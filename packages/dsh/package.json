@@ -1,0 +1,20 @@
+{
+  "name": "@pa-mem/dsh",
+  "version": "0.1.0",
+  "description": "pa-mem adapter for DSH: cordis plugin (recall injection, memory tools, staging, day log) and Dreaming CLI.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=24.9.0", "dsh": ">=0.2.2-rc.5 <0.3.0" },
+  "main": "src/plugin.ts",
+  "exports": { ".": "./src/plugin.ts", "./prestep": "./src/prestep.ts" },
+  "bin": { "pa-mem-dream": "bin/dream.ts" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "dependencies": { "@pa-mem/core": "0.1.0", "@pa-mem/providers": "0.1.0" },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/schemastery": "*",
+    "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/dsh-agent": "*",
+    "@deepseek-ai/dsh-llm": "*"
+  }
+}

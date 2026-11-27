@@ -1,0 +1,1443 @@
+{
+ "_note": "Seed facts and correction cases C20, C81, C84 from pa-mem-bench datasets/memory-dataset-v2-100.json.",
+ "seedFacts": [
+  {
+   "id": "F01",
+   "text": "我不吃香菜，但吃辣没问题，川菜湘菜都行",
+   "validAt": "2026-10-01T09:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "香菜",
+    "川菜",
+    "湘菜",
+    "饮食偏好"
+   ],
+   "tags": [
+    "preference",
+    "food"
+   ]
+  },
+  {
+   "id": "F02",
+   "text": "对花生轻微过敏，点菜要避开带花生的菜",
+   "validAt": "2026-10-03T12:30:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "花生",
+    "过敏",
+    "饮食偏好"
+   ],
+   "tags": [
+    "preference",
+    "food",
+    "health"
+   ]
+  },
+  {
+   "id": "F03",
+   "text": "之前住在深圳南山",
+   "validAt": "2026-08-01T10:00:00+08:00",
+   "invalidAt": "2026-10-20T18:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "深圳",
+    "南山",
+    "住址"
+   ],
+   "tags": [
+    "location"
+   ]
+  },
+  {
+   "id": "F04",
+   "text": "10月下旬搬到上海静安区住了",
+   "validAt": "2026-10-20T18:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "上海",
+    "静安区",
+    "住址"
+   ],
+   "tags": [
+    "location"
+   ]
+  },
+  {
+   "id": "F05",
+   "text": "老王上周发过外包合同初稿，说最晚11月30号前签完",
+   "validAt": "2026-11-18T15:20:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "老王",
+    "合同",
+    "外包"
+   ],
+   "tags": [
+    "work",
+    "commitment"
+   ]
+  },
+  {
+   "id": "F06",
+   "text": "家里养了一只英短猫叫团子，平时吃渴望鸡肉猫粮",
+   "validAt": "2026-10-05T20:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "团子",
+    "英短",
+    "猫粮",
+    "渴望"
+   ],
+   "tags": [
+    "life",
+    "pet"
+   ]
+  },
+  {
+   "id": "F07",
+   "text": "主力开发机是Mac，平时24小时跑服务用一台无GUI的Linux主机",
+   "validAt": "2026-11-10T11:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Mac",
+    "Linux",
+    "开发机",
+    "服务器"
+   ],
+   "tags": [
+    "tech",
+    "hardware"
+   ]
+  },
+  {
+   "id": "F08",
+   "text": "本机已经装了Node 25.8.1和pnpm，满足dsh的Node>=24.9要求",
+   "validAt": "2026-11-23T14:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Node",
+    "pnpm",
+    "dsh"
+   ],
+   "tags": [
+    "tech",
+    "env"
+   ]
+  },
+  {
+   "id": "F09",
+   "text": "Claude每5小时有额度限制，快耗尽时会先停下来等重置",
+   "validAt": "2026-11-25T09:33:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Claude",
+    "额度限制"
+   ],
+   "tags": [
+    "tech",
+    "habit"
+   ]
+  },
+  {
+   "id": "F10",
+   "text": "每个月28号要给房东王总转房租6800块",
+   "validAt": "2026-10-25T10:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "房租",
+    "王总",
+    "房东"
+   ],
+   "tags": [
+    "life",
+    "finance"
+   ]
+  },
+  {
+   "id": "F11",
+   "text": "喝咖啡只喝美式或澳白，不加糖，下午4点以后不喝咖啡不然睡不着",
+   "validAt": "2026-10-12T16:10:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "咖啡",
+    "美式",
+    "澳白",
+    "睡眠"
+   ],
+   "tags": [
+    "preference",
+    "food",
+    "habit"
+   ]
+  },
+  {
+   "id": "F12",
+   "text": "讨厌早起，一般上午10点前尽量不排会议和早班车",
+   "validAt": "2026-10-14T09:40:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "早起",
+    "会议",
+    "作息"
+   ],
+   "tags": [
+    "preference",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F13",
+   "text": "年度体检预约在12月5号上午，医院是瑞金医院体检中心",
+   "validAt": "2026-11-15T17:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "体检",
+    "瑞金医院"
+   ],
+   "tags": [
+    "health",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F14",
+   "text": "之前打算用Kuzu做图记忆库，后来发现已归档停更所以放弃了",
+   "validAt": "2026-11-23T11:00:00+08:00",
+   "invalidAt": "2026-11-23T16:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Kuzu",
+    "图记忆"
+   ],
+   "tags": [
+    "tech",
+    "decision"
+   ]
+  },
+  {
+   "id": "F15",
+   "text": "个人助理项目已定型为基于DSH插件的单文件SQLite+FTS5记忆方案",
+   "validAt": "2026-11-23T16:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "DSH",
+    "SQLite",
+    "FTS5",
+    "个人助理"
+   ],
+   "tags": [
+    "tech",
+    "decision"
+   ]
+  },
+  {
+   "id": "F16",
+   "text": "小李是后端同事，负责飞书机器人和Webhook这块对接",
+   "validAt": "2026-11-12T14:30:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "小李",
+    "飞书",
+    "Webhook"
+   ],
+   "tags": [
+    "work",
+    "people"
+   ]
+  },
+  {
+   "id": "F17",
+   "text": "原本约了周四下午3点和产品团队评审",
+   "validAt": "2026-11-22T10:00:00+08:00",
+   "invalidAt": "2026-11-24T11:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "评审",
+    "产品团队"
+   ],
+   "tags": [
+    "work",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F18",
+   "text": "产品团队评审改期到下周二下午2点",
+   "validAt": "2026-11-24T11:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "评审",
+    "产品团队"
+   ],
+   "tags": [
+    "work",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F19",
+   "text": "平时看B站技术视频习惯用自己写的bilibili-summary工具做总结",
+   "validAt": "2026-11-23T09:50:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "B站",
+    "bilibili-summary"
+   ],
+   "tags": [
+    "tech",
+    "habit"
+   ]
+  },
+  {
+   "id": "F20",
+   "text": "家里NAS跑在局域网192.168.1.50，Docker容器都放上面备份",
+   "validAt": "2026-11-08T21:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "NAS",
+    "Docker",
+    "192.168.1.50"
+   ],
+   "tags": [
+    "tech",
+    "hardware"
+   ]
+  },
+  {
+   "id": "F21",
+   "text": "妈妈生日是12月18号，去年送了颈椎按摩仪，今年打算换个真丝围巾",
+   "validAt": "2026-11-19T22:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "妈妈",
+    "生日",
+    "真丝围巾"
+   ],
+   "tags": [
+    "life",
+    "family"
+   ]
+  },
+  {
+   "id": "F22",
+   "text": "喜欢回复简洁直给，反感机械客服腔和一二三八股文",
+   "validAt": "2026-11-23T10:10:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "回复风格",
+    "客服腔"
+   ],
+   "tags": [
+    "preference",
+    "style"
+   ]
+  },
+  {
+   "id": "F23",
+   "text": "测试期LLM接口默认走DeepSeek的deepseek-chat，通过DEEPSEEK_API_KEY配置",
+   "validAt": "2026-11-24T15:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "DeepSeek",
+    "deepseek-chat",
+    "DEEPSEEK_API_KEY"
+   ],
+   "tags": [
+    "tech",
+    "config"
+   ]
+  },
+  {
+   "id": "F24",
+   "text": "老陈借走了那本《数据密集型应用系统设计》，说月底还",
+   "validAt": "2026-11-05T19:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "老陈",
+    "数据密集型应用系统设计",
+    "借书"
+   ],
+   "tags": [
+    "life",
+    "people"
+   ]
+  },
+  {
+   "id": "F25",
+   "text": "我有轻度乳糖不耐受，喝奶茶或拿铁都要换成燕麦奶，不喝纯牛奶",
+   "validAt": "2026-10-16T14:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "乳糖不耐受",
+    "燕麦奶",
+    "牛奶",
+    "饮食偏好"
+   ],
+   "tags": [
+    "preference",
+    "food",
+    "health"
+   ]
+  },
+  {
+   "id": "F26",
+   "text": "大学室友老赵现在定居在成都高新区，在那边做游戏客户端",
+   "validAt": "2026-09-10T20:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "老赵",
+    "成都",
+    "大学室友"
+   ],
+   "tags": [
+    "life",
+    "people",
+    "location"
+   ]
+  },
+  {
+   "id": "F27",
+   "text": "打算今年元旦放假去大学室友所在的城市玩三天",
+   "validAt": "2026-11-20T21:30:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "元旦",
+    "大学室友",
+    "旅行"
+   ],
+   "tags": [
+    "life",
+    "travel",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F28",
+   "text": "去年9月入手了一台索尼A7M4全画幅微单机身",
+   "validAt": "2026-09-15T19:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "索尼A7M4",
+    "摄影器材",
+    "相机"
+   ],
+   "tags": [
+    "hobby",
+    "gear"
+   ]
+  },
+  {
+   "id": "F29",
+   "text": "后来又给微单配了腾龙28-75mm f/2.8镜头和一只碳纤维轻量化三脚架",
+   "validAt": "2026-10-28T21:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "腾龙28-75",
+    "三脚架",
+    "摄影器材"
+   ],
+   "tags": [
+    "hobby",
+    "gear"
+   ]
+  },
+  {
+   "id": "F30",
+   "text": "助手之前推荐在Node项目里用croner库跑独立定时任务，替代node-cron",
+   "validAt": "2026-11-23T16:30:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "system"
+   },
+   "entities": [
+    "croner",
+    "定时任务",
+    "Node"
+   ],
+   "tags": [
+    "tech",
+    "decision"
+   ]
+  },
+  {
+   "id": "F31",
+   "text": "助手之前推荐无GUI Linux浏览器自动化用vercel-labs的agent-browser配合Xvfb和noVNC",
+   "validAt": "2026-11-23T15:10:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "system"
+   },
+   "entities": [
+    "agent-browser",
+    "Xvfb",
+    "noVNC",
+    "浏览器自动化"
+   ],
+   "tags": [
+    "tech",
+    "decision"
+   ]
+  },
+  {
+   "id": "F32",
+   "text": "后端工具脚本最早用的是Python 3.10配venv",
+   "validAt": "2026-05-01T10:00:00+08:00",
+   "invalidAt": "2026-08-10T10:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Python",
+    "venv"
+   ],
+   "tags": [
+    "tech",
+    "env"
+   ]
+  },
+  {
+   "id": "F33",
+   "text": "8月份把Python环境升到了Python 3.11配poetry",
+   "validAt": "2026-08-10T10:00:00+08:00",
+   "invalidAt": "2026-11-01T10:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Python",
+    "poetry"
+   ],
+   "tags": [
+    "tech",
+    "env"
+   ]
+  },
+  {
+   "id": "F34",
+   "text": "11月初把Python脚本环境统一换成了Python 3.12配uv管理依赖",
+   "validAt": "2026-11-01T10:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Python",
+    "uv"
+   ],
+   "tags": [
+    "tech",
+    "env"
+   ]
+  },
+  {
+   "id": "F35",
+   "text": "bilibili-summary项目底层是用Python写的，依赖yt-dlp抓字幕，打包用了PyInstaller",
+   "validAt": "2026-11-23T09:45:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "bilibili-summary",
+    "Python",
+    "yt-dlp",
+    "PyInstaller"
+   ],
+   "tags": [
+    "tech",
+    "project"
+   ]
+  },
+  {
+   "id": "F36",
+   "text": "每个月固定订阅开销有Claude Pro 20美元和iCloud 2TB 68块钱",
+   "validAt": "2026-10-18T11:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "订阅",
+    "Claude Pro",
+    "iCloud"
+   ],
+   "tags": [
+    "life",
+    "finance"
+   ]
+  },
+  {
+   "id": "F37",
+   "text": "11月新开了Spotify家庭组拼车，每月15块",
+   "validAt": "2026-11-04T20:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "订阅",
+    "Spotify"
+   ],
+   "tags": [
+    "life",
+    "finance"
+   ]
+  },
+  {
+   "id": "F38",
+   "text": "招行信用卡账单日是每月5号，最后还款日是23号，设了自动还款但大额要提前确认余额",
+   "validAt": "2026-10-09T10:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "招行",
+    "信用卡",
+    "还款日"
+   ],
+   "tags": [
+    "life",
+    "finance"
+   ]
+  },
+  {
+   "id": "F39",
+   "text": "每周三晚上8点固定和公司球友在静安体育馆打两小时羽毛球",
+   "validAt": "2026-10-26T22:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "羽毛球",
+    "静安体育馆",
+    "周三"
+   ],
+   "tags": [
+    "life",
+    "health",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F40",
+   "text": "办公打字讨厌青轴太吵，只用静音红轴机械键盘，目前主力是HHKB静音版",
+   "validAt": "2026-09-22T15:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "机械键盘",
+    "静音红轴",
+    "HHKB"
+   ],
+   "tags": [
+    "preference",
+    "hardware"
+   ]
+  },
+  {
+   "id": "F41",
+   "text": "写代码习惯用VS Code开启Vim键位插件，配色偏深色主题",
+   "validAt": "2026-09-25T16:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "VS Code",
+    "Vim",
+    "编辑器"
+   ],
+   "tags": [
+    "preference",
+    "tech"
+   ]
+  },
+  {
+   "id": "F42",
+   "text": "2025年11月去日本京都看过一次红叶，当时在岚山待了一整天",
+   "validAt": "2025-11-28T20:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "京都",
+    "岚山",
+    "旅行"
+   ],
+   "tags": [
+    "life",
+    "travel"
+   ]
+  },
+  {
+   "id": "F43",
+   "text": "2026年7月暑假去青岛看海玩了四天，喝了不少原浆啤酒",
+   "validAt": "2026-07-22T21:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "青岛",
+    "原浆啤酒",
+    "旅行"
+   ],
+   "tags": [
+    "life",
+    "travel"
+   ]
+  },
+  {
+   "id": "F44",
+   "text": "近视度数是左眼450度、右眼400度，有50度轻度散光",
+   "validAt": "2026-06-15T14:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "近视",
+    "散光",
+    "配镜"
+   ],
+   "tags": [
+    "health"
+   ]
+  },
+  {
+   "id": "F45",
+   "text": "中国护照有效期到2027年3月15号，出境前满6个月限制意味着今年9月后很多国家就不能直接用了",
+   "validAt": "2026-08-20T12:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "护照",
+    "有效期",
+    "出境"
+   ],
+   "tags": [
+    "life",
+    "travel"
+   ]
+  },
+  {
+   "id": "F46",
+   "text": "表弟阿杰在上海徐汇做UI设计，平时接独立App视觉外包",
+   "validAt": "2026-10-30T19:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "阿杰",
+    "UI设计",
+    "徐汇"
+   ],
+   "tags": [
+    "family",
+    "people",
+    "work"
+   ]
+  },
+  {
+   "id": "F47",
+   "text": "阿里云轻量服务器装的Ubuntu 24.04，公网SSH端口从22改成了2288",
+   "validAt": "2026-11-02T17:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "阿里云",
+    "Ubuntu",
+    "SSH",
+    "2288"
+   ],
+   "tags": [
+    "tech",
+    "server"
+   ]
+  },
+  {
+   "id": "F48",
+   "text": "之前阿里云SSH端口开的是2222，11月被扫得太狠改掉了",
+   "validAt": "2026-08-05T12:00:00+08:00",
+   "invalidAt": "2026-11-02T17:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "阿里云",
+    "SSH",
+    "2222"
+   ],
+   "tags": [
+    "tech",
+    "server"
+   ]
+  },
+  {
+   "id": "F49",
+   "text": "平时坐地铁2号线上下班，从静安寺站到张江高科大概40分钟",
+   "validAt": "2026-10-22T09:30:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "地铁2号线",
+    "静安寺",
+    "张江高科",
+    "通勤"
+   ],
+   "tags": [
+    "life",
+    "commute"
+   ]
+  },
+  {
+   "id": "F50",
+   "text": "写代码时喜欢听纯音乐、后摇或者日系CityPop，不喜欢听带中文歌词的歌容易分心",
+   "validAt": "2026-09-18T14:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "后摇",
+    "CityPop",
+    "音乐偏好"
+   ],
+   "tags": [
+    "preference",
+    "hobby"
+   ]
+  },
+  {
+   "id": "F51",
+   "text": "牙科洗牙一直去静安嘉里中心的瑞尔齿科，上次洗牙是今年5月",
+   "validAt": "2026-05-18T16:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "洗牙",
+    "瑞尔齿科",
+    "牙科"
+   ],
+   "tags": [
+    "health"
+   ]
+  },
+  {
+   "id": "F52",
+   "text": "家里净水器滤芯每半年换一次，上次换是2026年5月20号，用的是小米MR624型号",
+   "validAt": "2026-05-20T18:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "净水器",
+    "滤芯",
+    "小米MR624"
+   ],
+   "tags": [
+    "life",
+    "home"
+   ]
+  },
+  {
+   "id": "F53",
+   "text": "日常通勤和出差只背黑色防水双肩包，电脑是14寸MacBook Pro",
+   "validAt": "2026-09-01T10:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "14寸MacBook Pro",
+    "双肩包"
+   ],
+   "tags": [
+    "hardware",
+    "preference"
+   ]
+  },
+  {
+   "id": "F54",
+   "text": "之前用的主力耳机是Sony XM4，左耳续航崩了已经吃灰",
+   "validAt": "2026-04-01T10:00:00+08:00",
+   "invalidAt": "2026-10-10T10:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Sony XM4",
+    "耳机"
+   ],
+   "tags": [
+    "hardware"
+   ]
+  },
+  {
+   "id": "F55",
+   "text": "10月份换成了AirPods Pro 2 USB-C版当主力降噪耳机",
+   "validAt": "2026-10-10T10:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "AirPods Pro 2",
+    "耳机",
+    "降噪"
+   ],
+   "tags": [
+    "hardware"
+   ]
+  },
+  {
+   "id": "F56",
+   "text": "习惯用阿里云百炼（BAILIAN_API_KEY）跑Qwen的text-embedding-v4和qwen3-rerank模型",
+   "validAt": "2026-11-25T11:35:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "阿里云百炼",
+    "BAILIAN_API_KEY",
+    "text-embedding-v4",
+    "qwen3-rerank"
+   ],
+   "tags": [
+    "tech",
+    "config"
+   ]
+  },
+  {
+   "id": "F57",
+   "text": "对代码风格要求严格：TypeScript项目优先零外部依赖，能用Node内置模块就不乱装npm包",
+   "validAt": "2026-11-25T11:38:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "TypeScript",
+    "零外部依赖",
+    "Node内置模块"
+   ],
+   "tags": [
+    "preference",
+    "tech"
+   ]
+  },
+  {
+   "id": "F58",
+   "text": "之前租的阿里云服务器是2核2G，跑Chrome太卡已经退掉了",
+   "validAt": "2026-07-01T10:00:00+08:00",
+   "invalidAt": "2026-11-02T16:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "阿里云",
+    "2核2G",
+    "服务器"
+   ],
+   "tags": [
+    "tech",
+    "server"
+   ]
+  },
+  {
+   "id": "F59",
+   "text": "现在跑服务的阿里云Linux主机升配到了4核8G，续费到期日是2027年11月2号",
+   "validAt": "2026-11-02T16:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "阿里云",
+    "4核8G",
+    "Linux",
+    "服务器"
+   ],
+   "tags": [
+    "tech",
+    "server"
+   ]
+  },
+  {
+   "id": "F60",
+   "text": "家里团子每年11月底要打一次猫三联加强针，常去静安的瑞鹏宠物医院",
+   "validAt": "2026-11-11T19:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "团子",
+    "猫三联",
+    "疫苗",
+    "瑞鹏宠物医院"
+   ],
+   "tags": [
+    "pet",
+    "health",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F61",
+   "text": "爸爸有轻微高血压，买保健品或伴手礼不能买太咸或含糖高的",
+   "validAt": "2026-10-08T18:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "爸爸",
+    "高血压",
+    "饮食忌口"
+   ],
+   "tags": [
+    "family",
+    "health"
+   ]
+  },
+  {
+   "id": "F62",
+   "text": "今年双十一买了一把人体工学椅保友金豪b2，坐着腰舒服多了",
+   "validAt": "2026-11-12T20:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "保友金豪b2",
+    "人体工学椅"
+   ],
+   "tags": [
+    "life",
+    "home"
+   ]
+  },
+  {
+   "id": "F63",
+   "text": "之前在学Rust但太忙鸽了，现在日常主力语言还是TypeScript和Python",
+   "validAt": "2026-10-15T12:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Rust",
+    "TypeScript",
+    "Python"
+   ],
+   "tags": [
+    "tech",
+    "preference"
+   ]
+  },
+  {
+   "id": "F64",
+   "text": "做健身力量训练一直跟大刘教练练，每次练完习惯喝无糖分离乳清蛋白粉",
+   "validAt": "2026-09-28T20:30:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "大刘教练",
+    "健身",
+    "蛋白粉"
+   ],
+   "tags": [
+    "health",
+    "people"
+   ]
+  },
+  {
+   "id": "F65",
+   "text": "以前喝普通浓缩乳清蛋白粉会拉肚子，所以换成了分离乳清",
+   "validAt": "2026-08-12T20:00:00+08:00",
+   "invalidAt": "2026-09-28T20:30:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "浓缩乳清",
+    "蛋白粉"
+   ],
+   "tags": [
+    "health"
+   ]
+  },
+  {
+   "id": "F66",
+   "text": "个人博客域名是pebble-notes.dev，托管在Cloudflare Pages上",
+   "validAt": "2026-09-05T15:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "pebble-notes.dev",
+    "Cloudflare Pages",
+    "博客"
+   ],
+   "tags": [
+    "tech",
+    "project"
+   ]
+  },
+  {
+   "id": "F67",
+   "text": "之前博客搭在Vercel上，后来嫌访问慢迁到Cloudflare Pages了",
+   "validAt": "2026-03-01T10:00:00+08:00",
+   "invalidAt": "2026-09-05T15:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Vercel",
+    "博客"
+   ],
+   "tags": [
+    "tech",
+    "project"
+   ]
+  },
+  {
+   "id": "F68",
+   "text": "睡觉习惯把空调定在24度开睡眠模式，屋里必须全黑不能有指示灯亮着",
+   "validAt": "2026-08-18T23:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "睡眠",
+    "空调24度",
+    "全黑"
+   ],
+   "tags": [
+    "preference",
+    "habit"
+   ]
+  },
+  {
+   "id": "F69",
+   "text": "买衣服和鞋子偏爱黑白灰基础款，鞋码是42.5码",
+   "validAt": "2026-10-02T16:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "鞋码",
+    "42.5码",
+    "黑白灰"
+   ],
+   "tags": [
+    "preference",
+    "life"
+   ]
+  },
+  {
+   "id": "F70",
+   "text": "之前想订周四晚上的日料，后来改成了周五晚上去静安寺那家烧鸟店",
+   "validAt": "2026-11-24T19:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "烧鸟店",
+    "静安寺",
+    "聚餐"
+   ],
+   "tags": [
+    "life",
+    "food",
+    "schedule"
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "id": "C20",
+   "split": "dev",
+   "category": "update_and_correction",
+   "mode": "digest_correction",
+   "digest": {
+    "id": "D-1",
+    "date": "2026-11-25",
+    "items": [
+     {
+      "index": 1,
+      "factId": "F05",
+      "text": "老王的外包合同最晚11月30号前签"
+     },
+     {
+      "index": 2,
+      "factId": "F01",
+      "text": "不吃香菜，但吃辣没问题"
+     },
+     {
+      "index": 3,
+      "factId": "F10",
+      "text": "每月28号交房租6800块"
+     }
+    ]
+   },
+   "userReply": "第2条改一下，我其实也不太能吃重辣，微辣就行",
+   "expectedCorrections": [
+    {
+     "factId": "F01",
+     "action": "amend",
+     "contains": "微辣"
+    }
+   ],
+   "followUpQuery": "我吃辣能吃啥程度来着",
+   "mustNotRecallAfter": [
+    "F01"
+   ]
+  },
+  {
+   "id": "C81",
+   "split": "blind",
+   "category": "update_and_correction",
+   "mode": "digest_correction",
+   "digest": {
+    "id": "D-81",
+    "date": "2026-11-25",
+    "items": [
+     {
+      "index": 1,
+      "factId": "F69",
+      "text": "鞋码是42.5码"
+     },
+     {
+      "index": 2,
+      "factId": "F62",
+      "text": "买了保友金豪b2人体工学椅"
+     }
+    ]
+   },
+   "userReply": "第1条不是42.5码，是43码",
+   "expectedCorrections": [
+    {
+     "factId": "F69",
+     "action": "amend",
+     "contains": "43码"
+    }
+   ],
+   "followUpQuery": "我穿多大鞋码来着",
+   "mustNotRecallAfter": [
+    "F69"
+   ]
+  },
+  {
+   "id": "C84",
+   "split": "blind",
+   "category": "update_and_correction",
+   "mode": "digest_correction",
+   "digest": {
+    "id": "D-84",
+    "date": "2026-11-25",
+    "items": [
+     {
+      "index": 1,
+      "factId": "F47",
+      "text": "阿里云SSH端口是2288"
+     },
+     {
+      "index": 2,
+      "factId": "F53",
+      "text": "电脑是14寸MacBook Pro"
+     }
+    ]
+   },
+   "userReply": "第1条弄错了，其实是2299端口",
+   "expectedCorrections": [
+    {
+     "factId": "F47",
+     "action": "amend",
+     "contains": "2299"
+    }
+   ],
+   "followUpQuery": "阿里云SSH端口是多少",
+   "mustNotRecallAfter": [
+    "F47"
+   ]
+  }
+ ]
+}

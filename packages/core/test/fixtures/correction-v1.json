@@ -1,0 +1,572 @@
+{
+ "_note": "Seed facts and correction cases C20, C21, C22 from pa-mem-bench datasets/memory-dataset-v1.json.",
+ "seedFacts": [
+  {
+   "id": "F01",
+   "text": "我不吃香菜，但吃辣没问题，川菜湘菜都行",
+   "validAt": "2026-10-01T09:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "香菜",
+    "川菜",
+    "湘菜",
+    "饮食偏好"
+   ],
+   "tags": [
+    "preference",
+    "food"
+   ]
+  },
+  {
+   "id": "F02",
+   "text": "对花生轻微过敏，点菜要避开带花生的菜",
+   "validAt": "2026-10-03T12:30:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "花生",
+    "过敏",
+    "饮食偏好"
+   ],
+   "tags": [
+    "preference",
+    "food",
+    "health"
+   ]
+  },
+  {
+   "id": "F03",
+   "text": "之前住在深圳南山",
+   "validAt": "2026-08-01T10:00:00+08:00",
+   "invalidAt": "2026-10-20T18:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "深圳",
+    "南山",
+    "住址"
+   ],
+   "tags": [
+    "location"
+   ]
+  },
+  {
+   "id": "F04",
+   "text": "10月下旬搬到上海静安区住了",
+   "validAt": "2026-10-20T18:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "上海",
+    "静安区",
+    "住址"
+   ],
+   "tags": [
+    "location"
+   ]
+  },
+  {
+   "id": "F05",
+   "text": "老王上周发过外包合同初稿，说最晚11月30号前签完",
+   "validAt": "2026-11-18T15:20:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "老王",
+    "合同",
+    "外包"
+   ],
+   "tags": [
+    "work",
+    "commitment"
+   ]
+  },
+  {
+   "id": "F06",
+   "text": "家里养了一只英短猫叫团子，平时吃渴望鸡肉猫粮",
+   "validAt": "2026-10-05T20:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "团子",
+    "英短",
+    "猫粮",
+    "渴望"
+   ],
+   "tags": [
+    "life",
+    "pet"
+   ]
+  },
+  {
+   "id": "F07",
+   "text": "主力开发机是Mac，平时24小时跑服务用一台无GUI的Linux主机",
+   "validAt": "2026-11-10T11:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Mac",
+    "Linux",
+    "开发机",
+    "服务器"
+   ],
+   "tags": [
+    "tech",
+    "hardware"
+   ]
+  },
+  {
+   "id": "F08",
+   "text": "本机已经装了Node 25.8.1和pnpm，满足dsh的Node>=24.9要求",
+   "validAt": "2026-11-23T14:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Node",
+    "pnpm",
+    "dsh"
+   ],
+   "tags": [
+    "tech",
+    "env"
+   ]
+  },
+  {
+   "id": "F09",
+   "text": "Claude每5小时有额度限制，快耗尽时会先停下来等重置",
+   "validAt": "2026-11-25T09:33:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Claude",
+    "额度限制"
+   ],
+   "tags": [
+    "tech",
+    "habit"
+   ]
+  },
+  {
+   "id": "F10",
+   "text": "每个月28号要给房东转房租6800块",
+   "validAt": "2026-10-25T10:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "房租",
+    "房东"
+   ],
+   "tags": [
+    "life",
+    "finance"
+   ]
+  },
+  {
+   "id": "F11",
+   "text": "喝咖啡只喝美式或澳白，不加糖，下午4点以后不喝咖啡不然睡不着",
+   "validAt": "2026-10-12T16:10:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "咖啡",
+    "美式",
+    "澳白",
+    "睡眠"
+   ],
+   "tags": [
+    "preference",
+    "food",
+    "habit"
+   ]
+  },
+  {
+   "id": "F12",
+   "text": "讨厌早起，一般上午10点前尽量不排会议和早班车",
+   "validAt": "2026-10-14T09:40:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "早起",
+    "会议",
+    "作息"
+   ],
+   "tags": [
+    "preference",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F13",
+   "text": "年度体检预约在12月5号上午，医院是瑞金医院体检中心",
+   "validAt": "2026-11-15T17:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "体检",
+    "瑞金医院"
+   ],
+   "tags": [
+    "health",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F14",
+   "text": "之前打算用Kuzu做图记忆库，后来发现已归档停更所以放弃了",
+   "validAt": "2026-11-23T11:00:00+08:00",
+   "invalidAt": "2026-11-23T16:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "Kuzu",
+    "图记忆"
+   ],
+   "tags": [
+    "tech",
+    "decision"
+   ]
+  },
+  {
+   "id": "F15",
+   "text": "个人助理项目已定型为基于DSH插件的单文件SQLite+FTS5记忆方案",
+   "validAt": "2026-11-23T16:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "DSH",
+    "SQLite",
+    "FTS5",
+    "个人助理"
+   ],
+   "tags": [
+    "tech",
+    "decision"
+   ]
+  },
+  {
+   "id": "F16",
+   "text": "小李是后端同事，负责飞书机器人和Webhook这块对接",
+   "validAt": "2026-11-12T14:30:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "小李",
+    "飞书",
+    "Webhook"
+   ],
+   "tags": [
+    "work",
+    "people"
+   ]
+  },
+  {
+   "id": "F17",
+   "text": "原本约了周四下午3点和产品团队评审",
+   "validAt": "2026-11-22T10:00:00+08:00",
+   "invalidAt": "2026-11-24T11:00:00+08:00",
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "评审",
+    "产品团队"
+   ],
+   "tags": [
+    "work",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F18",
+   "text": "产品团队评审改期到下周二下午2点",
+   "validAt": "2026-11-24T11:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "评审",
+    "产品团队"
+   ],
+   "tags": [
+    "work",
+    "schedule"
+   ]
+  },
+  {
+   "id": "F19",
+   "text": "平时看B站技术视频习惯用自己写的bilibili-summary工具做总结",
+   "validAt": "2026-11-23T09:50:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "B站",
+    "bilibili-summary"
+   ],
+   "tags": [
+    "tech",
+    "habit"
+   ]
+  },
+  {
+   "id": "F20",
+   "text": "家里NAS跑在局域网192.168.1.50，Docker容器都放上面备份",
+   "validAt": "2026-11-08T21:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "NAS",
+    "Docker",
+    "192.168.1.50"
+   ],
+   "tags": [
+    "tech",
+    "hardware"
+   ]
+  },
+  {
+   "id": "F21",
+   "text": "妈妈生日是12月18号，去年送了颈椎按摩仪，今年打算换个真丝围巾",
+   "validAt": "2026-11-19T22:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "妈妈",
+    "生日",
+    "真丝围巾"
+   ],
+   "tags": [
+    "life",
+    "family"
+   ]
+  },
+  {
+   "id": "F22",
+   "text": "喜欢回复简洁直给，反感机械客服腔和一二三八股文",
+   "validAt": "2026-11-23T10:10:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "回复风格",
+    "客服腔"
+   ],
+   "tags": [
+    "preference",
+    "style"
+   ]
+  },
+  {
+   "id": "F23",
+   "text": "测试期LLM接口默认走DeepSeek的deepseek-chat，通过DEEPSEEK_API_KEY配置",
+   "validAt": "2026-11-24T15:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "DeepSeek",
+    "deepseek-chat",
+    "DEEPSEEK_API_KEY"
+   ],
+   "tags": [
+    "tech",
+    "config"
+   ]
+  },
+  {
+   "id": "F24",
+   "text": "老陈借走了那本《数据密集型应用系统设计》，说月底还",
+   "validAt": "2026-11-05T19:00:00+08:00",
+   "invalidAt": null,
+   "provenance": {
+    "source": "dsh:session:main",
+    "trust": "user"
+   },
+   "entities": [
+    "老陈",
+    "数据密集型应用系统设计",
+    "借书"
+   ],
+   "tags": [
+    "life",
+    "people"
+   ]
+  }
+ ],
+ "cases": [
+  {
+   "id": "C20",
+   "category": "update_and_correction",
+   "mode": "digest_correction",
+   "digest": {
+    "id": "D-2026-11-25",
+    "date": "2026-11-25",
+    "items": [
+     {
+      "index": 1,
+      "factId": "F05",
+      "text": "老王的外包合同最晚11月30号前签"
+     },
+     {
+      "index": 2,
+      "factId": "F01",
+      "text": "不吃香菜，但吃辣没问题"
+     },
+     {
+      "index": 3,
+      "factId": "F10",
+      "text": "每月28号交房租6800块"
+     }
+    ]
+   },
+   "userReply": "第2条改一下，我其实也不太能吃重辣，微辣就行",
+   "expectedCorrections": [
+    {
+     "factId": "F01",
+     "action": "amend",
+     "contains": "微辣"
+    }
+   ],
+   "followUpQuery": "我吃辣能吃啥程度来着",
+   "mustNotRecallAfter": [
+    "F01"
+   ],
+   "notes": "晨间摘要按编号更正（amend）：闭合旧F01并写入trust=user新事实"
+  },
+  {
+   "id": "C21",
+   "category": "update_and_correction",
+   "mode": "digest_correction",
+   "digest": {
+    "id": "D-2026-11-25",
+    "date": "2026-11-25",
+    "items": [
+     {
+      "index": 1,
+      "factId": "F09",
+      "text": "Claude每5小时有额度限制"
+     },
+     {
+      "index": 2,
+      "factId": "F24",
+      "text": "老陈借走了DDIA月底还"
+     }
+    ]
+   },
+   "userReply": "第2条忘掉吧，他昨天已经还我了",
+   "expectedCorrections": [
+    {
+     "factId": "F24",
+     "action": "invalidate"
+    }
+   ],
+   "followUpQuery": "老陈那本书还了没",
+   "mustNotRecallAfter": [
+    "F24"
+   ],
+   "notes": "晨间摘要按编号作废（invalidate）：闭合F24不物理删除，后续不再召回"
+  },
+  {
+   "id": "C22",
+   "category": "update_and_correction",
+   "mode": "digest_correction",
+   "digest": {
+    "id": "D-2026-11-25",
+    "date": "2026-11-25",
+    "items": [
+     {
+      "index": 1,
+      "factId": "F10",
+      "text": "每月28号交房租6800"
+     },
+     {
+      "index": 2,
+      "factId": "F13",
+      "text": "12月5号在瑞金医院体检"
+     }
+    ]
+   },
+   "userReply": "1和2都不太对，房租涨到7000了，体检推迟到12月12号",
+   "expectedCorrections": [
+    {
+     "factId": "F10",
+     "action": "amend",
+     "contains": "7000"
+    },
+    {
+     "factId": "F13",
+     "action": "amend",
+     "contains": "12月12"
+    }
+   ],
+   "followUpQuery": "房租现在多少钱，体检哪天",
+   "mustNotRecallAfter": [
+    "F10",
+    "F13"
+   ],
+   "notes": "单句同时纠正多条编号"
+  }
+ ]
+}

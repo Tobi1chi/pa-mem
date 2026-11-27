@@ -1,0 +1,2256 @@
+/**
+ * Core PaMemory engine:
+ * - Single-file dual-temporal SQLite store (facts + entities + tags + FTS5 + Float32 embeddings + staging_notes)
+ * - Hybrid retrieval: Short-query fast gate -> Daily frozen core index + tail hints + staging_notes ->
+ *   Planner -> Batch Embed + FTS5 + IDF-weighted 1-Hop Entity Expansion -> RRF -> Qwen Rerank (with 3-level degradation)
+ * - Two-stage anti-echo Dreaming (Draft -> Local Top-K -> Reconcile) with trust guard, run lock & L1->L2 archival
+ */
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { composeAmendText, parseCorrection } from "./correction.ts";
+import { dedupeBatch, invalidationVerdict, isRestatement, localDate, pastDueToEpisode, sourceMessage, userOnlyAsked } from "./dream-guards.ts";
+import {
+  buildDraftDreamingPrompt,
+  buildReconcileDreamingPrompt,
+  filterSessionForDreaming,
+  isOnlySmalltalk,
+  isValueLikeEntity,
+  MEMORY_RECALL_SOURCE,
+  normalizeEntityTagSplit,
+  parseDraftDreamingOutput,
+  parseReconcileOutput,
+  pickDigestFacts,
+  sanitizeStagingText,
+  TRUST_RANK,
+  type ExtractedDraft,
+  type ReconciledAction,
+} from "./dreaming.ts";
+import { calibrateReranker, findRerankProfile, type RerankProfile } from "./rerank-profile.ts";
+import { decodeFloat32, encodeFloat32, openMemoryDb, tx } from "./schema.ts";
+import { buildGrams, cosineSimilarity, escapeLike, factKey, ftsExpr, isTrivialQuery, normKey, scoreText } from "./text.ts";
+import type {
+  AddStagingNoteInput,
+  DeepSearchOptions,
+  EmbedderPort,
+  FactKind,
+  LlmPort,
+  MemoryCorrection,
+  MemoryFact,
+  MemoryFeedbackInput,
+  MemoryFeedbackResult,
+  MorningMemoryDigest,
+  NewFactInput,
+  QueryPlan,
+  QueryPlannerPort,
+  RecallHit,
+  RecallOptions,
+  RerankerPort,
+  SessionEntry,
+  StagingNote,
+  Trust,
+} from "./types.ts";
+
+export interface PaMemoryOptions {
+  /** SQLite file path or ":memory:" */
+  dbPath: string;
+  embedder?: EmbedderPort;
+  reranker?: RerankerPort;
+  planner?: QueryPlannerPort;
+  /** Default rerank threshold for hybrid_rerank mode (default 0.38) */
+  rerankThreshold?: number;
+  /** Default vector cosine floor (default 0.32) */
+  vectorFloor?: number;
+  /** Max unique entities kept in the frozen system entity directory (default 400) */
+  maxStaticEntities?: number;
+  /** Max total chars kept in same-day staging_notes (default 3000) */
+  maxStagingChars?: number;
+  /** Optional callback invoked when a remote stage degrades gracefully */
+  onDegrade?: (stage: string, err: unknown) => void;
+  /**
+   * Maps the reranker's raw scores onto the reference (qwen3-rerank) scale that recall thresholds are tuned on.
+   * Default: the built-in profile for `reranker.model`; an unknown model keeps raw scores and shows up as
+   * `rerankCalibration.status === "uncalibrated"` (hosts should warn). Pass null to always use raw scores.
+   */
+  rerankProfile?: RerankProfile | null;
+}
+
+export interface DreamingRunSummary {
+  runId: string;
+  status: "done" | "empty" | "failed";
+  filteredEntries: number;
+  newFacts: MemoryFact[];
+  invalidatedFactIds: string[];
+  /** Invalidations the LLM asked for that the guards refused (old fact kept active). */
+  rejectedInvalidations?: Array<{ factId: string; op: string; reason: string }>;
+  digest: MorningMemoryDigest | null;
+  error?: string;
+}
+
+interface FactRow {
+  rid: number;
+  id: string;
+  text: string;
+  valid_at: string;
+  invalid_at: string | null;
+  created_at: string;
+  provenance: string;
+  inferred: number;
+  kind: string | null;
+  expires_at: string | null;
+  archived_at: string | null;
+  rescued_count: number | null;
+  last_recalled_at: string | null;
+  subject: string | null;
+  aspect: string | null;
+  said_at: string | null;
+  source_ids: string | null;
+}
+
+/** Code-side facts about a Stage 1 draft: its key, and when and where the user said it. */
+interface DraftMeta {
+  key: string | null;
+  subject: string | null;
+  aspect: string | null;
+  saidAt: string | null;
+  sourceIds: string[];
+}
+
+interface ScopeFilter {
+  includeInvalidated?: boolean;
+  includeArchived?: boolean;
+}
+
+const CORE_KINDS = new Set<string>(["profile", "preference", "constraint"]);
+const CORE_TAGS = new Set<string>([
+  "preference",
+  "health",
+  "style",
+  "habit",
+  "people",
+  "schedule",
+  "location",
+  "finance",
+  "travel",
+]);
+
+const SNAPSHOT_KEY = "daily_entity_index";
+const DELTA_KEY = "daily_delta_entities";
+
+/** First-person / possessive / demonstrative-classifier cues: the user is asking about their own thing. */
+const PERSONAL_CUE_RE = /我|咱|俺|自己|家里|家门口|老家|(?:那|这)[台只辆盆双把件部套张棵个位]/u;
+/** "帮我写…/给我推荐…": the 我 is the beneficiary of a request, not an owner. */
+const REQUEST_ME_RE = /(?:帮|给|替|让|叫|陪|带|教|告诉)我/gu;
+/** Function / classifier / locative characters that may precede an anchor without narrowing it. */
+const FUNCTION_CHARS = new Set("的在那这把给用去从到上里我你他她咱和跟与及个台只盆双件部套张棵位些家是还换么吗呢".split(""));
+const HAN_RE = /\p{Script=Han}/u;
+/** Current-state / change cues: "还在用X吗", "换了没", "以前…". */
+const STATE_CUE_RE = /还在|还是|还用|还留|还开|还住|现在还|换了|换成|之前|以前|原来|最早/u;
+/** An anchor entity must be specific enough to mean "this exact thing", not a category word. */
+const MAX_ANCHOR_DF = 3;
+
+function isSpecificEntity(entity: string): boolean {
+  if (isValueLikeEntity(entity)) return false;
+  const chars = [...entity.trim()];
+  if (/[A-Za-z]/.test(entity)) return chars.length >= 3;
+  return chars.length >= 3;
+}
+
+/**
+ * Merge per-direction hit lists rank by rank (all lanes' #1, then all lanes' #2, ...), so one
+ * high-scoring direction cannot push every hit of another direction out of the final limit.
+ * Staging hits go first; duplicates keep their best score.
+ */
+export function mergeLanesRoundRobin(first: RecallHit[], lanes: RecallHit[][], limit: number): RecallHit[] {
+  const out: RecallHit[] = [];
+  const pos = new Map<string, number>();
+  const push = (h: RecallHit) => {
+    const i = pos.get(h.fact.id);
+    if (i !== undefined) {
+      if (h.score > out[i]!.score) out[i] = h;
+      return;
+    }
+    if (out.length >= limit) return;
+    pos.set(h.fact.id, out.length);
+    out.push(h);
+  };
+  for (const h of first) push(h);
+  const depth = Math.max(0, ...lanes.map((l) => l.length));
+  for (let rank = 0; rank < depth && out.length < limit; rank++) {
+    const tier = lanes.filter((l) => rank < l.length).map((l) => l[rank]!);
+    tier.sort((a, b) => b.score - a.score);
+    for (const h of tier) push(h);
+  }
+  return out;
+}
+
+export class PaMemory {
+  private readonly db: DatabaseSync;
+  private readonly embedder?: EmbedderPort;
+  private readonly reranker?: RerankerPort;
+  /** How reranker scores are mapped before thresholds (see rerank-profile.ts). */
+  readonly rerankCalibration?: { model: string; status: "profile" | "explicit" | "raw" | "uncalibrated"; a: number; b: number };
+  private readonly planner?: QueryPlannerPort;
+  private readonly defaultRerankThreshold: number;
+  private readonly defaultVectorFloor: number;
+  private readonly maxStaticEntities: number;
+  private readonly maxStagingChars: number;
+  private readonly onDegrade?: (stage: string, err: unknown) => void;
+
+  private embCache = new Map<string, Float32Array>();
+  private embCacheModel: string | null = null;
+  private embCacheLoaded = false;
+
+  private snapshotBaseText: string | null = null;
+  private staticEntityKeys = new Set<string>();
+  private totalActiveEntityCount = 0;
+  private deltaEntities: string[] = [];
+  private deltaEntityKeys = new Set<string>();
+
+  constructor(opts: PaMemoryOptions) {
+    this.db = openMemoryDb(opts.dbPath);
+    this.embedder = opts.embedder;
+    if (opts.reranker) {
+      const explicit = opts.rerankProfile;
+      const profile = explicit === undefined ? findRerankProfile(opts.reranker.model) : explicit;
+      this.rerankCalibration = {
+        model: opts.reranker.model,
+        status: explicit === null ? "raw" : explicit ? "explicit" : profile ? "profile" : "uncalibrated",
+        a: profile?.a ?? 1,
+        b: profile?.b ?? 0,
+      };
+      this.reranker = profile ? calibrateReranker(opts.reranker, profile) : opts.reranker;
+    }
+    this.planner = opts.planner;
+    this.defaultRerankThreshold = opts.rerankThreshold ?? 0.38;
+    this.defaultVectorFloor = opts.vectorFloor ?? 0.32;
+    this.maxStaticEntities = opts.maxStaticEntities ?? 400;
+    this.maxStagingChars = opts.maxStagingChars ?? 3000;
+    this.onDegrade = opts.onDegrade;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  addFact(input: NewFactInput): MemoryFact {
+    const now = new Date().toISOString();
+    const id = input.id ?? `fact_${randomUUID().slice(0, 12)}`;
+    const validAt = input.validAt ?? now;
+    const invalidAt = input.invalidAt ?? null;
+    const inferred = input.inferred ? 1 : 0;
+    const kind: FactKind = input.kind ?? "fact";
+    const expiresAt = input.expiresAt ?? null;
+    const archivedAt = input.archivedAt ?? null;
+    const split = normalizeEntityTagSplit(input.entities ?? [], input.tags ?? []);
+
+    tx(this.db, () => {
+      this.insertFactRowTx({
+        id,
+        text: input.text.trim(),
+        validAt,
+        invalidAt,
+        createdAt: now,
+        provenance: input.provenance,
+        inferred,
+        supersedes: input.supersedes ?? [],
+        runId: input.runId ?? null,
+        kind,
+        expiresAt,
+        archivedAt,
+        entities: split.entities,
+        tags: split.tags,
+      });
+    });
+
+    if (invalidAt === null && archivedAt === null) {
+      this.recordDeltaEntities(split.entities);
+    }
+    return this.getFact(id)!;
+  }
+
+  getFact(id: string): MemoryFact | null {
+    const row = this.db
+      .prepare(
+        "SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids FROM facts WHERE id = ?",
+      )
+      .get(id) as FactRow | undefined;
+    if (!row) return null;
+    return this.hydrateMany([row])[0] ?? null;
+  }
+
+  /**
+   * The versions each fact directly replaced (newest first, at most `perFact`), so recall can show "what it was before"
+   * next to the current version instead of leaving that to a separate history search.
+   */
+  previousVersions(ids: string[], perFact = 2): Map<string, MemoryFact[]> {
+    const out = new Map<string, MemoryFact[]>();
+    const uniq = [...new Set(ids)];
+    if (uniq.length === 0) return out;
+    const rows = this.db
+      .prepare(
+        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids, invalidated_by
+         FROM facts WHERE invalidated_by IN (${uniq.map(() => "?").join(",")}) AND invalid_reason = 'superseded'
+         ORDER BY invalid_at DESC, rid DESC`,
+      )
+      .all(...uniq) as unknown as Array<FactRow & { invalidated_by: string }>;
+    const facts = this.hydrateMany(rows);
+    rows.forEach((r, i) => {
+      const list = out.get(r.invalidated_by) ?? [];
+      if (list.length < perFact) list.push(facts[i]!);
+      out.set(r.invalidated_by, list);
+    });
+    return out;
+  }
+
+  /** Subject/aspect names of live keyed facts, most recently written first (what Stage 1 should reuse). */
+  listKnownKeys(limit = 300): Array<{ subject: string; aspect: string }> {
+    return this.db
+      .prepare(
+        `SELECT subject, aspect FROM facts
+         WHERE fact_key IS NOT NULL AND invalid_at IS NULL AND archived_at IS NULL
+         GROUP BY fact_key ORDER BY MAX(created_at) DESC LIMIT ?`,
+      )
+      .all(limit) as unknown as Array<{ subject: string; aspect: string }>;
+  }
+
+  /** Live facts per fact key. */
+  private activeFactsByKey(keys: string[]): Map<string, MemoryFact[]> {
+    const out = new Map<string, MemoryFact[]>();
+    const uniq = [...new Set(keys)];
+    if (uniq.length === 0) return out;
+    const rows = this.db
+      .prepare(
+        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids, fact_key
+         FROM facts WHERE fact_key IN (${uniq.map(() => "?").join(",")}) AND invalid_at IS NULL AND archived_at IS NULL
+         ORDER BY created_at ASC`,
+      )
+      .all(...uniq) as unknown as Array<FactRow & { fact_key: string }>;
+    const facts = this.hydrateMany(rows);
+    rows.forEach((r, i) => {
+      const list = out.get(r.fact_key) ?? [];
+      list.push(facts[i]!);
+      out.set(r.fact_key, list);
+    });
+    return out;
+  }
+
+  listActiveFacts(opts?: { includeArchived?: boolean }): MemoryFact[] {
+    const where = opts?.includeArchived ? "invalid_at IS NULL" : "invalid_at IS NULL AND archived_at IS NULL";
+    const rows = this.db
+      .prepare(
+        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids
+         FROM facts WHERE ${where} ORDER BY valid_at ASC, id ASC`,
+      )
+      .all() as unknown as FactRow[];
+    return this.hydrateMany(rows);
+  }
+
+  /** Embed facts matching scope (default active non-archived) that lack a stored embedding for the current model. */
+  /** Query-side embeddings: the embedder's embedQuery when it has one (instruction-tuned models), else embed. */
+  private embedQueries(texts: string[]): Promise<Float32Array[]> {
+    const e = this.embedder!;
+    return e.embedQuery ? e.embedQuery(texts) : e.embed(texts);
+  }
+
+  async syncEmbeddings(scope?: ScopeFilter): Promise<number> {
+    if (!this.embedder) return 0;
+    const model = this.embedder.model;
+    const scopeCond = this.scopeSql(scope, "f");
+    const missing = this.db
+      .prepare(
+        `SELECT f.id, f.text, f.invalid_at, f.archived_at FROM facts f
+         LEFT JOIN fact_embeddings e ON e.fact_id = f.id AND e.model = ?
+         WHERE ${scopeCond} AND e.fact_id IS NULL`,
+      )
+      .all(model) as unknown as Array<{ id: string; text: string; invalid_at: string | null; archived_at: string | null }>;
+
+    if (missing.length === 0) return 0;
+
+    // Bulk load entities for missing facts in chunks (avoid N+1 queries)
+    const entMap = this.fetchEntityMap(missing.map((m) => m.id));
+    const textsToEmbed = missing.map((m) => {
+      const ents = entMap.get(m.id) ?? [];
+      return ents.length > 0 ? `${m.text}（相关：${ents.join("、")}）` : m.text;
+    });
+
+    const vectors = await this.embedder.embed(textsToEmbed);
+    tx(this.db, () => {
+      const stmt = this.db.prepare("INSERT OR REPLACE INTO fact_embeddings (fact_id, model, dim, vec) VALUES (?, ?, ?, ?)");
+      for (let i = 0; i < missing.length; i++) {
+        const v = vectors[i]!;
+        const m = missing[i]!;
+        stmt.run(m.id, model, v.length, encodeFloat32(v));
+        if (this.embCacheLoaded && this.embCacheModel === model && m.invalid_at === null && m.archived_at === null) {
+          this.embCache.set(m.id, v);
+        }
+      }
+    });
+    return missing.length;
+  }
+
+  /** Add a same-day append-only staging note (rejects external trust & trivial/empty content). */
+  addStagingNote(input: AddStagingNoteInput): StagingNote | null {
+    if (input.trust === "external" || input.source === MEMORY_RECALL_SOURCE) return null;
+    const clean = sanitizeStagingText(input.text);
+    if (!clean) return null;
+    if (clean.length > this.maxStagingChars) return null;
+
+    const ts = input.ts ?? new Date().toISOString();
+    const trust: Trust = input.trust ?? "user";
+
+    let insertedId = 0;
+    tx(this.db, () => {
+      const existing = this.db
+        .prepare("SELECT id, length(text) AS len FROM staging_notes ORDER BY id ASC")
+        .all() as unknown as Array<{ id: number; len: number }>;
+      let total = existing.reduce((s, r) => s + r.len, 0);
+      const delStmt = this.db.prepare("DELETE FROM staging_notes WHERE id = ?");
+      for (const row of existing) {
+        if (total + clean.length <= this.maxStagingChars) break;
+        delStmt.run(row.id);
+        total -= row.len;
+      }
+      const res = this.db
+        .prepare("INSERT INTO staging_notes (session_id, ts, trust, text) VALUES (?, ?, ?, ?)")
+        .run(input.sessionId, ts, trust, clean);
+      insertedId = Number(res.lastInsertRowid);
+    });
+
+    return { id: insertedId, sessionId: input.sessionId, ts, trust, text: clean };
+  }
+
+  listStagingNotes(): StagingNote[] {
+    const rows = this.db
+      .prepare("SELECT id, session_id, ts, trust, text FROM staging_notes ORDER BY id ASC")
+      .all() as unknown as Array<{ id: number; session_id: string; ts: string; trust: Trust; text: string }>;
+    return rows.map((r) => ({
+      id: r.id,
+      sessionId: r.session_id,
+      ts: r.ts,
+      trust: r.trust,
+      text: r.text,
+    }));
+  }
+
+  clearStagingNotes(): number {
+    const res = this.db.prepare("DELETE FROM staging_notes").run();
+    return Number(res.changes);
+  }
+
+  formatStagingNotesForPlanner(notes?: StagingNote[]): string {
+    const list = notes ?? this.listStagingNotes();
+    if (list.length === 0) return "";
+    return list
+      .map((n) => {
+        const tm = n.ts.length >= 16 ? n.ts.slice(11, 16) : n.ts.slice(0, 10);
+        return `- [#${n.id}] (${tm}) ${n.text}`;
+      })
+      .join("\n");
+  }
+
+  /**
+   * Archive expired L1 schedule facts into L2 (archived_at = now) without deleting them.
+   */
+  archiveExpiredFacts(now = new Date(), graceDays = 14): number {
+    const cutoff = new Date(now.getTime() - graceDays * 86400_000).toISOString();
+    const nowIso = now.toISOString();
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM facts
+         WHERE invalid_at IS NULL AND archived_at IS NULL
+           AND expires_at IS NOT NULL AND expires_at < ?`,
+      )
+      .all(cutoff) as unknown as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+
+    tx(this.db, () => {
+      const stmt = this.db.prepare("UPDATE facts SET archived_at = ? WHERE id = ? AND archived_at IS NULL");
+      for (const r of rows) {
+        stmt.run(nowIso, r.id);
+        this.embCache.delete(r.id);
+      }
+    });
+    return rows.length;
+  }
+
+  /**
+   * Rebuild and persist the frozen daily 2-layer entity snapshot.
+   * Caps static system directory at maxStaticEntities, prioritizing core profile/preference/constraint entities.
+   */
+  rebuildDailyEntitySnapshot(now = new Date()): string {
+    const rows = this.db
+      .prepare(
+        `SELECT f.id AS fact_id, f.kind AS kind, f.rescued_count AS rescued_count, fe.entity AS entity, fe.entity_key AS entity_key, ft.tag AS tag
+         FROM facts f
+         JOIN fact_entities fe ON fe.fact_id = f.id
+         LEFT JOIN fact_tags ft ON ft.fact_id = f.id
+         WHERE f.invalid_at IS NULL AND f.archived_at IS NULL`,
+      )
+      .all() as unknown as Array<{
+        fact_id: string;
+        kind: string | null;
+        rescued_count: number | null;
+        entity: string;
+        entity_key: string;
+        tag: string | null;
+      }>;
+
+    interface EntMeta {
+      entity: string;
+      entityKey: string;
+      tags: Set<string>;
+      isCore: boolean;
+      rescuedSum: number;
+      factIds: Set<string>;
+    }
+    const byKey = new Map<string, EntMeta>();
+
+    for (const r of rows) {
+      if (isValueLikeEntity(r.entity)) continue;
+      let meta = byKey.get(r.entity_key);
+      if (!meta) {
+        meta = {
+          entity: r.entity,
+          entityKey: r.entity_key,
+          tags: new Set<string>(),
+          isCore: false,
+          rescuedSum: 0,
+          factIds: new Set<string>(),
+        };
+        byKey.set(r.entity_key, meta);
+      }
+      if (!meta.factIds.has(r.fact_id)) {
+        meta.factIds.add(r.fact_id);
+        meta.rescuedSum += r.rescued_count ?? 0;
+      }
+      const tag = r.tag ?? "general";
+      meta.tags.add(tag);
+      if (CORE_KINDS.has(r.kind ?? "fact") || CORE_TAGS.has(tag)) {
+        meta.isCore = true;
+      }
+    }
+
+    this.totalActiveEntityCount = byKey.size;
+    let selected: EntMeta[];
+    if (byKey.size <= this.maxStaticEntities) {
+      selected = [...byKey.values()];
+    } else {
+      selected = [...byKey.values()]
+        .sort((a, b) => {
+          const ar = a.rescuedSum > 0;
+          const br = b.rescuedSum > 0;
+          if (ar !== br) return ar ? -1 : 1;
+          if (a.isCore !== b.isCore) return a.isCore ? -1 : 1;
+          if (a.rescuedSum !== b.rescuedSum) return b.rescuedSum - a.rescuedSum;
+          const fd = b.factIds.size - a.factIds.size;
+          if (fd !== 0) return fd;
+          return a.entityKey.localeCompare(b.entityKey);
+        })
+        .slice(0, this.maxStaticEntities);
+    }
+
+    this.staticEntityKeys = new Set(selected.map((m) => m.entityKey));
+    const byTag = new Map<string, Set<string>>();
+    for (const m of selected) {
+      const tags = m.tags.size > 0 ? [...m.tags] : ["general"];
+      for (const tag of tags) {
+        let set = byTag.get(tag);
+        if (!set) {
+          set = new Set<string>();
+          byTag.set(tag, set);
+        }
+        set.add(m.entity);
+      }
+    }
+
+    const lines: string[] = [];
+    for (const tag of [...byTag.keys()].sort()) {
+      const ents = [...byTag.get(tag)!].sort();
+      if (ents.length > 0) lines.push(`[${tag}] ${ents.join("、")}`);
+    }
+    const text = lines.join("\n");
+    this.snapshotBaseText = text;
+    this.deltaEntities = [];
+    this.deltaEntityKeys.clear();
+
+    const nowIso = now.toISOString();
+    tx(this.db, () => {
+      this.db
+        .prepare("INSERT OR REPLACE INTO meta_snapshots (key, value, updated_at) VALUES (?, ?, ?)")
+        .run(
+          SNAPSHOT_KEY,
+          JSON.stringify({
+            text,
+            staticKeys: [...this.staticEntityKeys],
+            totalActiveEntityCount: this.totalActiveEntityCount,
+          }),
+          nowIso,
+        );
+      this.db.prepare("DELETE FROM meta_snapshots WHERE key = ?").run(DELTA_KEY);
+    });
+
+    return text;
+  }
+
+  /**
+   * Return deterministic frozen daily 2-layer tree index + optional append-only [今日变更] delta.
+   */
+  buildEntityIndex(): string {
+    this.ensureSnapshotLoaded();
+    if (!this.snapshotBaseText) return this.deltaEntities.length > 0 ? `[今日变更] ${this.deltaEntities.join("、")}` : "";
+    if (this.deltaEntities.length === 0) return this.snapshotBaseText;
+    return `${this.snapshotBaseText}\n[今日变更] ${this.deltaEntities.join("、")}`;
+  }
+
+  /**
+   * Off-directory long-tail candidates for the planner (user side only, never in the cached prefix).
+   * Three lanes so implicit questions are covered, not just literal mentions:
+   * literal entity mention (boundary-checked) > lexical scan (digits stripped, so dates do not
+   * flood it) interleaved with query-embedding nearest facts. Only facts that carry at least one
+   * entity outside the static directory are kept.
+   */
+  async findTailHints(
+    query: string,
+    limit = 8,
+    scope?: ScopeFilter,
+  ): Promise<{ entities: string[]; facts: MemoryFact[] }> {
+    this.ensureSnapshotLoaded();
+    const includeHistory = Boolean(scope?.includeInvalidated || scope?.includeArchived);
+    if (this.totalActiveEntityCount <= this.maxStaticEntities && !includeHistory) return { entities: [], facts: [] };
+    const isOffDir = (e: string): boolean => {
+      if (isValueLikeEntity(e)) return false;
+      const k = normKey(e);
+      return includeHistory || !(this.staticEntityKeys.has(k) || this.deltaEntityKeys.has(k));
+    };
+
+    const literal = this.findLiteralEntityFacts(query, scope);
+    const lexQuery = query.replace(/\d+/g, " ");
+    const lexical = this.lexicalSearch(lexQuery, null, 12, scope).map((x) => x.fact);
+    let vector: MemoryFact[] = [];
+    if (this.embedder) {
+      try {
+        vector = (await this.vectorSearch(query, null, 8, this.defaultVectorFloor, scope)).map((x) => x.fact);
+      } catch {
+        /* degrade to literal + lexical hints */
+      }
+    }
+
+    const facts: MemoryFact[] = [];
+    const seen = new Set<string>();
+    const push = (f: MemoryFact | undefined): void => {
+      if (!f || facts.length >= limit || seen.has(f.id) || !f.entities.some(isOffDir)) return;
+      seen.add(f.id);
+      facts.push(f);
+    };
+    literal.forEach(push);
+    for (let i = 0; i < Math.max(lexical.length, vector.length); i++) {
+      push(lexical[i]);
+      push(vector[i]);
+    }
+    const entities = [...new Set(facts.flatMap((f) => f.entities.filter(isOffDir)))];
+    return { entities, facts };
+  }
+
+  /** Back-compat sync variant: literal + lexical lanes only, entity names only. */
+  findTailEntityHints(query: string, limit = 15, scope?: ScopeFilter): string[] {
+    this.ensureSnapshotLoaded();
+    const includeHistory = Boolean(scope?.includeInvalidated || scope?.includeArchived);
+    if (this.totalActiveEntityCount <= this.maxStaticEntities && !includeHistory) return [];
+    const facts = [
+      ...this.findLiteralEntityFacts(query, scope),
+      ...this.lexicalSearch(query.replace(/\d+/g, " "), null, 12, scope).map((x) => x.fact),
+    ];
+    const out: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const f of facts) {
+      for (const ent of f.entities) {
+        if (isValueLikeEntity(ent)) continue;
+        const k = normKey(ent);
+        if (seenKeys.has(k)) continue;
+        if (!includeHistory && (this.staticEntityKeys.has(k) || this.deltaEntityKeys.has(k))) continue;
+        seenKeys.add(k);
+        out.push(ent);
+        if (out.length >= limit) return out;
+      }
+    }
+    return out;
+  }
+
+  /** Live facts whose (rare, boundary-checked) entity name appears verbatim in the query. */
+  private findLiteralEntityFacts(query: string, scope?: ScopeFilter): MemoryFact[] {
+    const q = normKey(query);
+    const rows = this.db
+      .prepare(
+        `SELECT fe.entity AS entity, fe.entity_key AS k, f.id AS id
+         FROM fact_entities fe JOIN facts f ON f.id = fe.fact_id
+         WHERE ${this.scopeSql(scope, "f")}`,
+      )
+      .all() as unknown as Array<{ entity: string; k: string; id: string }>;
+    const byKey = new Map<string, { entity: string; ids: Set<string> }>();
+    for (const r of rows) {
+      if ([...r.k].length < 2 || isValueLikeEntity(r.entity) || !q.includes(r.k)) continue;
+      let m = byKey.get(r.k);
+      if (!m) byKey.set(r.k, (m = { entity: r.entity, ids: new Set() }));
+      m.ids.add(r.id);
+    }
+    const ids: string[] = [];
+    const ranked = [...byKey.entries()]
+      .filter(([k, m]) => m.ids.size <= MAX_ANCHOR_DF && this.anchorStandsAlone(q, k))
+      .sort((a, b) => [...b[0]].length - [...a[0]].length);
+    for (const [, m] of ranked) for (const id of m.ids) if (!ids.includes(id)) ids.push(id);
+    const map = this.getFactsMap(ids);
+    return ids.map((id) => map.get(id)).filter((f): f is MemoryFact => Boolean(f && this.passesScope(f, scope)));
+  }
+
+  /**
+   * Retrieve relevant active long-term facts (and cross-session staging notes when planned).
+   * Always returns [] for trivial acknowledgements / chitchat with zero remote API calls.
+   */
+  async recall(query: string, opts: RecallOptions = {}): Promise<RecallHit[]> {
+    if (isTrivialQuery(query)) return [];
+    const limit = opts.limit ?? 5;
+    const requestedMode =
+      opts.mode ??
+      (this.planner && this.embedder && this.reranker
+        ? "planned_hybrid_rerank"
+        : this.embedder && this.reranker
+          ? "hybrid_rerank"
+          : this.embedder
+            ? "hybrid"
+            : "lexical");
+    const rerankThreshold = opts.rerankThreshold ?? this.defaultRerankThreshold;
+    const vectorFloor = opts.vectorFloor ?? this.defaultVectorFloor;
+    const tagFilter = opts.tags?.length ? new Set(opts.tags.map(normKey)) : null;
+    const scope: ScopeFilter = {
+      includeInvalidated: opts.includeInvalidated,
+      includeArchived: opts.includeArchived,
+    };
+
+    // Level 1: planned_hybrid_rerank -> degrades to hybrid_rerank if planner/remote fails
+    let effectiveMode = requestedMode;
+    if (effectiveMode === "planned_hybrid_rerank" && this.planner && this.embedder && this.reranker) {
+      try {
+        const { hits } = await this.recallPlanned(query, {
+          limit,
+          tagFilter,
+          rerankThreshold,
+          vectorFloor,
+          sessionId: opts.sessionId,
+          scope,
+        });
+        return hits;
+      } catch (err) {
+        this.onDegrade?.("planner", err);
+        effectiveMode = "hybrid_rerank";
+      }
+    }
+
+    return this.recallSingleShot(query, {
+      limit,
+      mode: effectiveMode === "planned_hybrid_rerank" ? "hybrid_rerank" : effectiveMode,
+      tagFilter,
+      rerankThreshold,
+      vectorFloor,
+      explicitRerankThreshold: opts.rerankThreshold,
+      scope,
+    });
+  }
+
+  /**
+   * Public helper to inspect both the generated QueryPlan and recalled hits for diagnostics/eval.
+   */
+  async recallWithPlan(
+    query: string,
+    opts: Omit<RecallOptions, "mode"> = {},
+  ): Promise<{ plan: QueryPlan; hits: RecallHit[] }> {
+    if (isTrivialQuery(query)) return { plan: { needMemory: false, directions: [] }, hits: [] };
+    if (!this.planner || !this.embedder || !this.reranker) {
+      const hits = await this.recall(query, { ...opts, mode: "hybrid_rerank" });
+      return { plan: { needMemory: true, directions: [query] }, hits };
+    }
+    const tagFilter = opts.tags?.length ? new Set(opts.tags.map(normKey)) : null;
+    const scope: ScopeFilter = {
+      includeInvalidated: opts.includeInvalidated,
+      includeArchived: opts.includeArchived,
+    };
+    try {
+      return await this.recallPlanned(query, {
+        limit: opts.limit ?? 6,
+        tagFilter,
+        rerankThreshold: opts.rerankThreshold ?? this.defaultRerankThreshold,
+        vectorFloor: opts.vectorFloor ?? this.defaultVectorFloor,
+        sessionId: opts.sessionId,
+        scope,
+      });
+    } catch (err) {
+      this.onDegrade?.("planner", err);
+      const hits = await this.recallSingleShot(query, {
+        limit: opts.limit ?? 6,
+        mode: "hybrid_rerank",
+        tagFilter,
+        rerankThreshold: opts.rerankThreshold ?? this.defaultRerankThreshold,
+        vectorFloor: opts.vectorFloor ?? this.defaultVectorFloor,
+        explicitRerankThreshold: opts.rerankThreshold,
+        scope,
+      });
+      return { plan: { needMemory: true, directions: [query] }, hits };
+    }
+  }
+
+  private async recallSingleShot(
+    query: string,
+    cfg: {
+      limit: number;
+      mode: "lexical" | "hybrid" | "hybrid_rerank";
+      tagFilter: Set<string> | null;
+      rerankThreshold: number;
+      vectorFloor: number;
+      explicitRerankThreshold?: number;
+      primaryFloorOverride?: number;
+      relGap?: number;
+      poolLimit?: number;
+      scope: ScopeFilter;
+    },
+  ): Promise<RecallHit[]> {
+    let mode = cfg.mode;
+    const poolLimit = cfg.poolLimit ?? 12;
+    const lexRanked = this.lexicalSearch(query, cfg.tagFilter, poolLimit, cfg.scope);
+
+    let vecRanked: Array<{ fact: MemoryFact; score: number }> = [];
+    if (mode !== "lexical" && this.embedder) {
+      try {
+        await this.syncEmbeddings(cfg.scope);
+        vecRanked = await this.vectorSearch(query, cfg.tagFilter, poolLimit, cfg.vectorFloor, cfg.scope);
+      } catch (err) {
+        this.onDegrade?.("embedder", err);
+        mode = "lexical";
+      }
+    }
+
+    const seedIds = [
+      ...lexRanked.slice(0, 3).map((x) => x.fact.id),
+      ...vecRanked.slice(0, 3).map((x) => x.fact.id),
+    ];
+    const hop1Facts = this.expandOneHop(seedIds, cfg.tagFilter, 6, cfg.scope);
+    const candidates = this.fuseCandidatesRrf(lexRanked, vecRanked, hop1Facts, poolLimit);
+    if (candidates.length === 0) return [];
+
+    if (mode === "lexical") {
+      return candidates.filter((c) => c.lexicalScore >= 1).slice(0, cfg.limit);
+    }
+
+    if (mode === "hybrid" || !this.reranker) {
+      return this.filterHybridFallback(candidates, cfg.vectorFloor, cfg.limit);
+    }
+
+    let reranked;
+    try {
+      reranked = await this.reranker.rerank(
+        query,
+        candidates.map((c) => c.fact.text),
+        Math.min(candidates.length, cfg.poolLimit ? poolLimit : 10),
+      );
+    } catch (err) {
+      this.onDegrade?.("reranker", err);
+      return this.filterHybridFallback(candidates, cfg.vectorFloor, cfg.limit);
+    }
+
+    const fused: Array<{ cand: RecallHit; combined: number; r: number }> = [];
+    for (const item of reranked) {
+      const cand = candidates[item.index];
+      if (!cand) continue;
+      cand.rerankScore = item.score;
+      const lexBonus = cand.lexicalScore >= 2 ? 0.04 : 0;
+      const combined = 0.55 * item.score + 0.45 * cand.vectorScore + lexBonus;
+      cand.score = combined;
+      fused.push({ cand, combined, r: item.score });
+    }
+    fused.sort((a, b) => b.combined - a.combined);
+    if (fused.length === 0) return [];
+
+    const primaryFloor =
+      cfg.primaryFloorOverride !== undefined
+        ? cfg.primaryFloorOverride
+        : cfg.explicitRerankThreshold !== undefined
+          ? cfg.explicitRerankThreshold
+          : Math.max(cfg.rerankThreshold, 0.54);
+    if (cfg.explicitRerankThreshold === 0) {
+      return fused.slice(0, cfg.limit).map((x) => x.cand);
+    }
+
+    const top = fused[0]!;
+    if (top.combined < primaryFloor) return [];
+
+    const relGap = cfg.relGap ?? 0.14;
+    const kept: RecallHit[] = [top.cand];
+    for (const entry of fused.slice(1)) {
+      const strongCombined = entry.combined >= primaryFloor && entry.combined >= top.combined - relGap;
+      const strongCoConstraint = entry.r >= 0.54 && entry.r >= top.r - 0.11 && entry.cand.vectorScore >= 0.38;
+      const strongIndependent = entry.combined >= 0.62 && entry.r >= 0.64 && entry.cand.vectorScore >= 0.5;
+      const strongHop1 =
+        entry.cand.via.includes("hop1") && entry.combined >= 0.56 && entry.r >= 0.6 && entry.cand.vectorScore >= 0.45;
+      if (strongCombined || strongCoConstraint || strongIndependent || strongHop1) {
+        kept.push(entry.cand);
+      }
+      if (kept.length >= cfg.limit) break;
+    }
+    return kept;
+  }
+
+  /**
+   * On-demand deep search for iterative Pass@2 recovery:
+   * - Bypasses Planner gate entirely and runs relaxed hybrid_rerank across query + subQueries
+   * - Optionally spans L2 archived / invalidated facts and same-day staging_notes
+   * - Increments rescued_count on returned active facts for access-driven promotion
+   */
+  async deepSearch(opts: DeepSearchOptions): Promise<RecallHit[]> {
+    const q = opts.query.trim();
+    if (!q) return [];
+
+    const limit = opts.limit ?? 12;
+    const scope: ScopeFilter = {
+      includeInvalidated: Boolean(opts.includeHistory),
+      includeArchived: Boolean(opts.includeHistory),
+    };
+    const mode: "lexical" | "hybrid" | "hybrid_rerank" =
+      this.embedder && this.reranker ? "hybrid_rerank" : this.embedder ? "hybrid" : "lexical";
+
+    const rawLanes = opts.subQueries?.length
+      ? [...opts.subQueries.map((s) => s.trim()).filter(Boolean).slice(0, 5), q]
+      : [q];
+    const lanes = [...new Set(rawLanes)];
+
+    const laneResults = await Promise.all(
+      lanes.map((lane) =>
+        this.recallSingleShot(lane, {
+          limit: Math.max(limit, 10),
+          mode,
+          tagFilter: null,
+          rerankThreshold: 0.35,
+          vectorFloor: 0.26,
+          primaryFloorOverride: 0.36,
+          relGap: 0.28,
+          poolLimit: 16,
+          scope,
+        }),
+      ),
+    );
+
+    const stagingHits: RecallHit[] = [];
+    if (opts.includeStaging !== false) {
+      const notes = this.listStagingNotes();
+      const gramsList = lanes.map((l) => buildGrams(l));
+      for (const n of notes) {
+        if (opts.sessionId && n.sessionId === opts.sessionId) continue;
+        let bestSc = 0;
+        for (const g of gramsList) {
+          const sc = scoreText(n.text, g);
+          if (sc > bestSc) bestSc = sc;
+        }
+        if (bestSc >= 1) {
+          stagingHits.push({
+            fact: {
+              id: `staging_${n.id}`,
+              text: n.text,
+              validAt: n.ts,
+              invalidAt: null,
+              createdAt: n.ts,
+              provenance: { source: `staging:${n.sessionId}`, trust: n.trust },
+              inferred: false,
+              entities: [],
+              tags: ["today"],
+              kind: "episode",
+            },
+            score: 0.95,
+            lexicalScore: bestSc,
+            vectorScore: 0,
+            rerankScore: null,
+            via: ["staging"],
+          });
+        }
+      }
+      stagingHits.sort((a, b) => b.lexicalScore - a.lexicalScore);
+    }
+
+    // Rank-interleaved round-robin merging prevents one noisy sub-query lane from starving other lanes' top hits.
+    const ordered: RecallHit[] = [];
+    const seenIndex = new Map<string, number>();
+    const maxDepth = Math.max(0, ...laneResults.map((l) => l.length));
+    for (let rank = 0; rank < maxDepth; rank++) {
+      const tier: RecallHit[] = [];
+      for (const laneHits of laneResults) {
+        if (rank < laneHits.length) tier.push(laneHits[rank]!);
+      }
+      tier.sort((a, b) => b.score - a.score);
+      for (const h of tier) {
+        const existingIdx = seenIndex.get(h.fact.id);
+        if (existingIdx !== undefined) {
+          if (h.score > ordered[existingIdx]!.score) ordered[existingIdx] = h;
+          continue;
+        }
+        seenIndex.set(h.fact.id, ordered.length);
+        ordered.push(h);
+      }
+      if (ordered.length >= limit) break;
+    }
+
+    const out: RecallHit[] = [];
+    const outIds = new Set<string>();
+    for (const h of [...stagingHits, ...ordered]) {
+      if (outIds.has(h.fact.id)) continue;
+      outIds.add(h.fact.id);
+      out.push(h);
+      if (out.length >= limit) break;
+    }
+    if (opts.recordRescue !== false && out.length > 0) {
+      const activeIds = out
+        .filter((h) => !h.via.includes("staging") && h.fact.invalidAt === null && h.fact.archivedAt === null)
+        .map((h) => h.fact.id);
+      if (activeIds.length > 0) {
+        const nowIso = new Date().toISOString();
+        tx(this.db, () => {
+          const stmt = this.db.prepare(
+            "UPDATE facts SET rescued_count = rescued_count + 1, last_recalled_at = ? WHERE id = ? AND invalid_at IS NULL AND archived_at IS NULL",
+          );
+          for (const fid of activeIds) stmt.run(nowIso, fid);
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Immediate mid-conversation feedback mutation (invalidate / amend / add).
+   * Enforces hard security guard: external trust can never mutate memory.
+   */
+  async applyFeedback(input: MemoryFeedbackInput, llm?: LlmPort): Promise<MemoryFeedbackResult> {
+    const effTrust: Trust = input.trust ?? "user";
+    if (effTrust === "external") {
+      return { ok: false, action: input.action, reason: "External trust cannot mutate memory via feedback" };
+    }
+
+    const source = input.source ?? "pa:feedback";
+    const now = new Date().toISOString();
+
+    if (input.action === "add") {
+      const text = input.text?.trim();
+      if (!text) return { ok: false, action: "add", reason: "Missing text for add action" };
+      const created = this.addFact({
+        text,
+        validAt: now,
+        provenance: { source, trust: effTrust },
+        inferred: false,
+        entities: input.entities ?? [],
+        tags: input.tags ?? [],
+        kind: input.kind ?? "fact",
+      });
+      if (this.embedder) {
+        try {
+          await this.syncEmbeddings();
+        } catch (err) {
+          this.onDegrade?.("embedder", err);
+        }
+      }
+      return { ok: true, action: "add", createdFact: created };
+    }
+
+    const normalizedFactId = input.factId?.trim().replace(/^\[|\]$/g, "") || undefined;
+    let target: MemoryFact | null = normalizedFactId ? this.getFact(normalizedFactId) : null;
+    if (!target && input.targetQuery) {
+      const hits = await this.deepSearch({
+        query: input.targetQuery,
+        limit: 1,
+        includeStaging: false,
+        recordRescue: false,
+      });
+      target = hits[0]?.fact ?? null;
+    }
+    if (!target) {
+      return { ok: false, action: input.action, reason: "Target fact not found" };
+    }
+    if (TRUST_RANK[effTrust] < TRUST_RANK[target.provenance.trust]) {
+      return { ok: false, action: input.action, reason: "Insufficient trust rank to modify target fact" };
+    }
+
+    if (input.action === "invalidate") {
+      tx(this.db, () => {
+        this.db
+          .prepare("UPDATE facts SET invalid_at = ?, invalid_reason = ? WHERE id = ? AND invalid_at IS NULL")
+          .run(now, "user_feedback", target!.id);
+        this.embCache.delete(target!.id);
+      });
+      return { ok: true, action: "invalidate", closedFactId: target.id };
+    }
+
+    const newPart = input.text?.trim();
+    if (!newPart) return { ok: false, action: "amend", reason: "Missing text for amend action" };
+
+    let finalText: string;
+    let entities = input.entities?.length ? [...new Set([...target.entities, ...input.entities])] : [...target.entities];
+    if (input.replaceFrom) {
+      finalText = composeAmendText(target.text, newPart, input.replaceFrom);
+    } else if (llm) {
+      finalText = composeAmendText(target.text, newPart);
+      try {
+        const raw = await llm.complete({
+          system:
+            '你是记忆纠偏合并助手。给定原记忆、用户更正内容和旧实体，输出保留未改部分并替换已改部分的完整中文事实，及更新后的 Key 实体列表（不含纯数字/端口/价格）。只输出 JSON：{"text":"...","entities":["..."]}',
+          user: JSON.stringify({ oldText: target.text, userCorrection: newPart, oldEntities: target.entities }),
+          json: true,
+        });
+        const parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, "")) as {
+          text?: unknown;
+          entities?: unknown;
+        };
+        if (typeof parsed.text === "string" && parsed.text.trim()) finalText = parsed.text.trim();
+        if (Array.isArray(parsed.entities)) {
+          const parsedEnts = parsed.entities.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+          if (parsedEnts.length > 0) entities = parsedEnts;
+        }
+      } catch (err) {
+        this.onDegrade?.("feedback_llm", err);
+      }
+    } else if ([...newPart].length >= 12 && [...target.text].length <= 14) {
+      finalText = newPart;
+    } else {
+      finalText = composeAmendText(target.text, newPart);
+    }
+
+    if (input.replaceFrom) {
+      const rfNorm = normKey(input.replaceFrom);
+      entities = entities.filter((e) => normKey(e) !== rfNorm);
+    }
+    entities = entities.filter((e) => !isValueLikeEntity(e));
+
+    const created = this.addFact({
+      text: finalText,
+      validAt: now,
+      provenance: { source, trust: effTrust },
+      inferred: false,
+      entities,
+      tags: input.tags?.length ? input.tags : target.tags,
+      kind: input.kind ?? target.kind,
+      expiresAt: target.expiresAt,
+      supersedes: [target.id],
+    });
+    if (this.embedder) {
+      try {
+        await this.syncEmbeddings();
+      } catch (err) {
+        this.onDegrade?.("embedder", err);
+      }
+    }
+    return { ok: true, action: "amend", closedFactId: target.id, createdFact: created };
+  }
+
+  /**
+   * Deterministic anchors: specific library entities literally named in the query.
+   * `active`: present in 1..MAX_ANCHOR_DF active facts. `superseded`: present only in closed/archived facts.
+   */
+  private findQueryAnchors(query: string): { active: string[]; superseded: Array<{ entity: string; factIds: string[] }> } {
+    const q = normKey(query);
+    const rows = this.db
+      .prepare(
+        `SELECT fe.entity AS entity, fe.entity_key AS k, f.id AS id,
+                (f.invalid_at IS NULL AND f.archived_at IS NULL) AS live
+         FROM fact_entities fe JOIN facts f ON f.id = fe.fact_id`,
+      )
+      .all() as unknown as Array<{ entity: string; k: string; id: string; live: number }>;
+    const byKey = new Map<string, { entity: string; live: Set<string>; dead: Set<string> }>();
+    for (const r of rows) {
+      if (!q.includes(r.k)) continue;
+      let m = byKey.get(r.k);
+      if (!m) byKey.set(r.k, (m = { entity: r.entity, live: new Set(), dead: new Set() }));
+      (r.live ? m.live : m.dead).add(r.id);
+    }
+    const active: string[] = [];
+    const superseded: Array<{ entity: string; factIds: string[] }> = [];
+    for (const m of byKey.values()) {
+      if (!isSpecificEntity(m.entity)) continue;
+      if (!this.anchorStandsAlone(q, normKey(m.entity))) continue;
+      if (m.live.size > 0 && m.live.size <= MAX_ANCHOR_DF) active.push(m.entity);
+      else if (m.live.size === 0 && m.dead.size > 0) superseded.push({ entity: m.entity, factIds: [...m.dead] });
+    }
+    // Drop anchors contained in a longer anchor ("iPhone" inside "iPhone 14 Pro").
+    const keep = (e: string, all: string[]) => !all.some((o) => o !== e && o.includes(e));
+    const allNames = [...active, ...superseded.map((s) => s.entity)];
+    return {
+      active: active.filter((e) => keep(e, allNames)),
+      superseded: superseded.filter((s) => keep(s.entity, allNames)),
+    };
+  }
+
+  /**
+   * Is the anchor used as the name of the thing, not as the head of a longer, different name?
+   * - Latin anchors must be whole tokens ("Git" in "GitLab", "Mac" in "Mac mini" are rejected).
+   * - Han anchors preceded by a content modifier ("建行信用卡", "法签的有效期") must have that
+   *   modifier next to the anchor somewhere in the library; otherwise it names another object.
+   */
+  private anchorStandsAlone(q: string, anchor: string): boolean {
+    const i = q.indexOf(anchor);
+    if (i < 0) return false;
+    const before = [...q.slice(0, i)];
+    const after = q.slice(i + anchor.length);
+    if (/[a-z0-9]/i.test(anchor)) {
+      const prev = before.at(-1) ?? "";
+      if (/[a-z0-9]/i.test(prev) || /^[a-z0-9]/i.test(after) || /^ [a-z0-9]/i.test(after)) return false;
+      return true;
+    }
+    let p = before.length - 1;
+    if (before[p] === "的") p -= 1;
+    const c1 = before[p];
+    if (!c1 || !HAN_RE.test(c1) || FUNCTION_CHARS.has(c1)) return true;
+    const c0 = before[p - 1];
+    const modifier = c0 && HAN_RE.test(c0) && !FUNCTION_CHARS.has(c0) ? c0 + c1 : c1;
+    const texts = this.db
+      .prepare("SELECT text FROM facts WHERE invalid_at IS NULL AND archived_at IS NULL AND lower(text) LIKE ? ESCAPE '\\'")
+      .all(`%${escapeLike(anchor)}%`) as unknown as Array<{ text: string }>;
+    return texts.some((t) => t.text.toLowerCase().includes(modifier));
+  }
+
+  /**
+   * Current successors of closed facts: explicit invalidated_by links first, otherwise active facts
+   * sharing a specific entity with the closed fact. Reranked against the query; returns at most 2.
+   */
+  private async findSuccessorHits(query: string, closedIds: string[], scope: ScopeFilter): Promise<RecallHit[]> {
+    if (closedIds.length === 0 || !this.reranker) return [];
+    const ph = closedIds.map(() => "?").join(",");
+    const linked = this.db
+      .prepare(`SELECT DISTINCT invalidated_by AS id FROM facts WHERE id IN (${ph}) AND invalidated_by IS NOT NULL`)
+      .all(...closedIds) as unknown as Array<{ id: string }>;
+    const shared = this.db
+      .prepare(
+        `SELECT DISTINCT f.id AS id FROM fact_entities old
+         JOIN fact_entities fe ON fe.entity_key = old.entity_key AND fe.fact_id <> old.fact_id
+         JOIN facts f ON f.id = fe.fact_id
+         WHERE old.fact_id IN (${ph}) AND f.invalid_at IS NULL AND f.archived_at IS NULL`,
+      )
+      .all(...closedIds) as unknown as Array<{ id: string }>;
+    const ids = [...new Set([...linked.map((r) => r.id), ...shared.map((r) => r.id)])].slice(0, 20);
+    const facts = [...this.getFactsMap(ids).values()].filter((f) => this.passesScope(f, scope) || f.invalidAt === null);
+    if (facts.length === 0) return [];
+    const ranked = await this.reranker.rerank(query, facts.map((f) => f.text), facts.length);
+    const linkedSet = new Set(linked.map((r) => r.id));
+    return ranked
+      .filter((r) => linkedSet.has(facts[r.index]!.id) || r.score >= 0.45)
+      .slice(0, 2)
+      .map((r) => ({
+        fact: facts[r.index]!,
+        score: r.score,
+        lexicalScore: 0,
+        vectorScore: 0,
+        rerankScore: r.score,
+        via: ["hop1"] as RecallHit["via"],
+      }));
+  }
+
+  private async recallPlanned(
+    query: string,
+    cfg: {
+      limit: number;
+      tagFilter: Set<string> | null;
+      rerankThreshold: number;
+      vectorFloor: number;
+      sessionId?: string;
+      scope: ScopeFilter;
+    },
+  ): Promise<{ plan: QueryPlan; hits: RecallHit[] }> {
+    const entityIndex = this.buildEntityIndex();
+    const stagingNotes = this.listStagingNotes();
+    const todayNotesText = stagingNotes.length > 0 ? this.formatStagingNotesForPlanner(stagingNotes) : undefined;
+    const tail = await this.findTailHints(query, 8, cfg.scope);
+
+    let plan = await this.planner!.plan(query, {
+      entityIndex,
+      todayNotesText,
+      tailEntityHints: tail.entities.length > 0 ? tail.entities : undefined,
+      tailFactHints:
+        tail.facts.length > 0
+          ? tail.facts.map((f) => `${f.entities.slice(0, 3).join("/")}：${[...f.text].slice(0, 32).join("")}`)
+          : undefined,
+    });
+
+    // Deterministic guard against planner over-refusal: the query names a specific library entity
+    // (or one that only exists in superseded facts) and is clearly about the user's own things.
+    const anchors = this.findQueryAnchors(query);
+    const personal = PERSONAL_CUE_RE.test(query.replace(REQUEST_ME_RE, ""));
+    const stateQ = STATE_CUE_RE.test(query);
+    const supersededHit = anchors.superseded.length > 0 && (personal || stateQ);
+    const activeHit = anchors.active.length > 0 && personal;
+    if (!plan.needMemory && (activeHit || supersededHit)) {
+      plan = {
+        ...plan,
+        needMemory: true,
+        directions: [...anchors.active, ...anchors.superseded.map((s) => s.entity)].slice(0, 4),
+        override: supersededHit ? "superseded" : "anchor",
+      };
+    }
+    let successorLane: RecallHit[] = [];
+    if (supersededHit) {
+      try {
+        successorLane = await this.findSuccessorHits(
+          query,
+          anchors.superseded.flatMap((s) => s.factIds),
+          cfg.scope,
+        );
+      } catch (err) {
+        this.onDegrade?.("reranker", err);
+      }
+    }
+
+    const stagingHits: RecallHit[] = [];
+    if (plan.todayNoteIds?.length && stagingNotes.length > 0) {
+      const noteMap = new Map(stagingNotes.map((n) => [n.id, n]));
+      for (const nid of plan.todayNoteIds) {
+        const note = noteMap.get(nid);
+        if (!note) continue;
+        // Same-session dedup: skip notes already in active session history
+        if (cfg.sessionId && note.sessionId === cfg.sessionId) continue;
+        stagingHits.push({
+          fact: {
+            id: `staging_${note.id}`,
+            text: note.text,
+            validAt: note.ts,
+            invalidAt: null,
+            createdAt: note.ts,
+            provenance: { source: `staging:${note.sessionId}`, trust: note.trust },
+            inferred: false,
+            entities: [],
+            tags: ["today"],
+            kind: "episode",
+          },
+          score: 0.99,
+          lexicalScore: 0,
+          vectorScore: 0,
+          rerankScore: null,
+          via: ["staging"],
+        });
+      }
+    }
+
+    const isAgg = plan.isAggregation === true;
+    const effectiveLimit = isAgg ? Math.max(cfg.limit, 12) : cfg.limit;
+
+    if (!plan.needMemory || plan.directions.length === 0) {
+      return { plan, hits: stagingHits.slice(0, effectiveLimit) };
+    }
+
+    const searchLanes = plan.directions.includes(query) ? plan.directions : [...plan.directions, query];
+    let dirVecs: Float32Array[];
+    try {
+      await this.syncEmbeddings(cfg.scope);
+      dirVecs = await this.embedQueries(searchLanes);
+    } catch (err) {
+      this.onDegrade?.("embedder", err);
+      const lexHits = await this.recallSingleShot(query, {
+        limit: effectiveLimit,
+        mode: "lexical",
+        tagFilter: cfg.tagFilter,
+        rerankThreshold: cfg.rerankThreshold,
+        vectorFloor: cfg.vectorFloor,
+        scope: cfg.scope,
+      });
+      return { plan, hits: [...stagingHits, ...lexHits].slice(0, effectiveLimit) };
+    }
+
+    const embMap = this.getActiveOrScopedEmbeddings(this.embedder!.model, cfg.scope);
+    const decodedEmbs = [...embMap.entries()].map(([factId, vec]) => ({ factId, vec }));
+    const isHistorical = Boolean(cfg.scope.includeInvalidated || cfg.scope.includeArchived);
+    const baseFloor = Math.max(cfg.rerankThreshold, 0.54);
+    const primaryFloor = isAgg || isHistorical ? Math.min(baseFloor, 0.48) : baseFloor;
+    const perDirPool = isAgg ? 10 : 6;
+    const perDirKeep = isAgg ? 6 : 3;
+    const relGap = isAgg || isHistorical ? 0.22 : 0.12;
+
+    const perDirResults = await Promise.all(
+      searchLanes.map(async (dir, idx) => {
+        const qVec = dirVecs[idx]!;
+        const lexRanked = this.lexicalSearch(dir, cfg.tagFilter, perDirPool, cfg.scope);
+
+        const topMatches: Array<{ factId: string; score: number }> = [];
+        for (const row of decodedEmbs) {
+          const sim = cosineSimilarity(qVec, row.vec);
+          if (sim >= cfg.vectorFloor) topMatches.push({ factId: row.factId, score: sim });
+        }
+        topMatches.sort((a, b) => b.score - a.score);
+        const candidateSlice = topMatches.slice(0, perDirPool * 2);
+        const factLookup = this.getFactsMap(candidateSlice.map((m) => m.factId));
+        const topVec: Array<{ fact: MemoryFact; score: number }> = [];
+        for (const m of candidateSlice) {
+          const f = factLookup.get(m.factId);
+          if (!f || !this.passesScope(f, cfg.scope) || !this.passesTags(f, cfg.tagFilter)) continue;
+          topVec.push({ fact: f, score: m.score });
+          if (topVec.length >= perDirPool) break;
+        }
+
+        const seedIds = [...lexRanked.slice(0, 2).map((x) => x.fact.id), ...topVec.slice(0, 2).map((x) => x.fact.id)];
+        const hop1 = this.expandOneHop(seedIds, cfg.tagFilter, isAgg ? 6 : 4, cfg.scope);
+        const cands = this.fuseCandidatesRrf(lexRanked, topVec, hop1, perDirPool);
+        if (cands.length === 0) return [] as RecallHit[];
+
+        let reranked;
+        try {
+          reranked = await this.reranker!.rerank(
+            dir,
+            cands.map((c) => c.fact.text),
+            cands.length,
+          );
+        } catch (err) {
+          this.onDegrade?.("reranker", err);
+          return this.filterHybridFallback(cands, cfg.vectorFloor, perDirKeep);
+        }
+
+        const fused = reranked
+          .map((item) => {
+            const cand = cands[item.index]!;
+            cand.rerankScore = item.score;
+            const lexBonus = cand.lexicalScore >= 2 ? 0.04 : 0;
+            const combined = 0.55 * item.score + 0.45 * cand.vectorScore + lexBonus;
+            cand.score = combined;
+            return { cand, combined, r: item.score };
+          })
+          .sort((a, b) => b.combined - a.combined);
+
+        const top = fused[0];
+        if (!top || top.combined < primaryFloor) return [] as RecallHit[];
+
+        const kept: RecallHit[] = [top.cand];
+        for (const entry of fused.slice(1)) {
+          const close = entry.combined >= primaryFloor && entry.combined >= top.combined - relGap;
+          const hopStrong =
+            entry.cand.via.includes("hop1") &&
+            (isAgg
+              ? entry.combined >= 0.48 && entry.r >= 0.45
+              : entry.combined >= 0.56 && entry.r >= 0.6 && entry.cand.vectorScore >= 0.45);
+          if (close || hopStrong) kept.push(entry.cand);
+          if (kept.length >= perDirKeep) break;
+        }
+        return kept;
+      }),
+    );
+
+    return { plan, hits: mergeLanesRoundRobin(stagingHits, [successorLane, ...perDirResults], effectiveLimit) };
+  }
+
+  /**
+   * Two-stage anti-echo Dreaming:
+   * - Filters out pa-memory-recall blocks & smalltalk
+   * - Acquires dreaming_runs idempotency lock
+   * - Stage 1: Draft extract (zero old-DB context)
+   * - Stage 2a: Local hybrid Top-K recall of related existing facts (<=35)
+   * - Stage 2b: Reconcile (ADD/SUPERSEDE/MERGE/NOOP) with Trust enforcement
+   * - Single atomic tx for DB facts + digests, followed by L1->L2 archival, snapshot rebuild & optional staging clear
+   * - Deterministic guards (dream-guards.ts): question-only days skip extraction, in-batch dedupe,
+   *   restatements become NOOP, and an old fact is only invalidated when the replacement keeps or
+   *   replaces its time/number details (and a MERGE carries its content)
+   */
+  async runDreaming(
+    entries: SessionEntry[],
+    llm: LlmPort,
+    now = new Date(),
+    opts: { clearStaging?: boolean; archiveAfterDays?: number; timeZone?: string } = {},
+  ): Promise<DreamingRunSummary> {
+    const runId = `dream_${randomUUID().slice(0, 10)}`;
+    const nowIso = now.toISOString();
+    const filtered = filterSessionForDreaming(entries);
+
+    if (filtered.length === 0 || isOnlySmalltalk(filtered) || userOnlyAsked(filtered)) {
+      this.db
+        .prepare("INSERT INTO dreaming_runs (id, status, started_at, finished_at, consolidated, new_facts) VALUES (?, 'empty', ?, ?, ?, 0)")
+        .run(runId, nowIso, nowIso, filtered.length);
+      if (opts.clearStaging) this.clearStagingNotes();
+      return {
+        runId,
+        status: "empty",
+        filteredEntries: filtered.length,
+        newFacts: [],
+        invalidatedFactIds: [],
+        digest: null,
+      };
+    }
+
+    // Acquire run lock via dreaming_runs (reject concurrent run started within 10 minutes)
+    const activeLockCutoff = new Date(now.getTime() - 600_000).toISOString();
+    const running = this.db
+      .prepare("SELECT id FROM dreaming_runs WHERE status = 'running' AND started_at > ? LIMIT 1")
+      .get(activeLockCutoff) as { id: string } | undefined;
+    if (running) {
+      return {
+        runId,
+        status: "failed",
+        filteredEntries: filtered.length,
+        newFacts: [],
+        invalidatedFactIds: [],
+        digest: null,
+        error: `Dreaming run already in progress: ${running.id}`,
+      };
+    }
+
+    this.db
+      .prepare("INSERT INTO dreaming_runs (id, status, started_at, consolidated, new_facts) VALUES (?, 'running', ?, ?, 0)")
+      .run(runId, nowIso, filtered.length);
+
+    try {
+      // Determine maximum allowable trust from session entries
+      const hasUserEntry = filtered.some((e) => (e.trust ?? (e.role === "user" ? "user" : "system")) === "user");
+      const hasExternalOnly = !hasUserEntry && filtered.some((e) => e.trust === "external");
+      const maxSessionTrust: Trust = hasExternalOnly ? "external" : "user";
+
+      // Stage 1: Draft extract. Stage 1 sees the names of existing fact keys (no fact text) so it reuses them.
+      const draftPrompt = buildDraftDreamingPrompt(filtered, { now, timeZone: opts.timeZone, knownKeys: this.listKnownKeys() });
+      const rawDrafts = await llm.complete({ system: draftPrompt.system, user: draftPrompt.user, json: true });
+      const drafts = parseDraftDreamingOutput(rawDrafts);
+
+      if (drafts.length === 0) {
+        const fin = new Date().toISOString();
+        this.db
+          .prepare("UPDATE dreaming_runs SET status = 'empty', finished_at = ?, new_facts = 0 WHERE id = ?")
+          .run(fin, runId);
+        if (opts.clearStaging) this.clearStagingNotes();
+        return {
+          runId,
+          status: "empty",
+          filteredEntries: filtered.length,
+          newFacts: [],
+          invalidatedFactIds: [],
+          digest: null,
+        };
+      }
+
+      // Key, source and said-at time of each draft come from code: the key from subject + aspect, the time from the
+      // latest message it cites (not from the LLM rewriting a date into the text).
+      const byMsgId = new Map<string, SessionEntry>(filtered.map((e, i) => [`m${i + 1}`, e]));
+      const meta: DraftMeta[] = drafts.map((d) => {
+        const src = d.src.map((id) => byMsgId.get(id)).filter((e): e is SessionEntry => !!e);
+        const ts = src.map((e) => e.ts).sort();
+        if (d.category && !d.entities.some((e) => normKey(e) === normKey(d.category!))) d.entities.push(d.category);
+        return { key: factKey(d.subject, d.aspect), subject: d.subject, aspect: d.aspect, saidAt: ts.at(-1) ?? null, sourceIds: src.map((e) => e.id) };
+      });
+      const keyedOld = this.activeFactsByKey(meta.map((m) => m.key).filter((k): k is string => !!k));
+
+      // Stage 2a: related existing facts. Facts with the same subject + aspect come first: they are the ones a draft most
+      // likely updates. Whether it does is still decided by content (Stage 2 + guards), never by the key alone, because
+      // aspect names drift and LLM facts are not always one value each.
+      let relatedExisting: MemoryFact[] = [];
+      {
+        const activeCountRow = this.db
+          .prepare("SELECT COUNT(*) AS cnt FROM facts WHERE invalid_at IS NULL AND archived_at IS NULL")
+          .get() as { cnt: number };
+        if (activeCountRow.cnt <= 25) {
+          relatedExisting = this.listActiveFacts();
+        } else {
+          const relatedMap = new Map<string, MemoryFact>();
+          for (const m of meta) for (const f of m.key ? (keyedOld.get(m.key) ?? []) : []) relatedMap.set(f.id, f);
+          if (this.embedder) {
+            try {
+              await this.syncEmbeddings();
+            } catch (err) {
+              this.onDegrade?.("dreaming_embedder", err);
+            }
+          }
+          for (const d of drafts) {
+            const lex = this.lexicalSearch(`${d.text} ${d.entities.join(" ")}`, null, 8);
+            let vec: Array<{ fact: MemoryFact; score: number }> = [];
+            if (this.embedder) {
+              try {
+                vec = await this.vectorSearch(d.text, null, 8, 0.28);
+              } catch (err) {
+                this.onDegrade?.("dreaming_embedder", err);
+              }
+            }
+            const seeds = [...lex.slice(0, 3).map((x) => x.fact.id), ...vec.slice(0, 3).map((x) => x.fact.id)];
+            const hops = this.expandOneHop(seeds, null, 4);
+            for (const item of lex) relatedMap.set(item.fact.id, item.fact);
+            for (const item of vec) relatedMap.set(item.fact.id, item.fact);
+            for (const f of hops) relatedMap.set(f.id, f);
+            if (relatedMap.size >= 40) break;
+          }
+          relatedExisting = [...relatedMap.values()].slice(0, 40);
+        }
+      }
+
+      // Stage 2b: Reconcile
+      const asAdd = (d: ExtractedDraft, i: number): ReconciledAction => ({
+        op: "ADD", text: d.text, entities: d.entities, tags: d.tags, kind: d.kind, expiresAt: d.expiresAt,
+        inferred: d.inferred, trust: d.trust, supersedes: [], draft: i,
+      });
+      let actions: ReconciledAction[];
+      if (relatedExisting.length > 0) {
+        const recPrompt = buildReconcileDreamingPrompt(drafts, relatedExisting);
+        const rawRec = await llm.complete({ system: recPrompt.system, user: recPrompt.user, json: true });
+        actions = parseReconcileOutput(rawRec);
+      } else {
+        actions = drafts.map(asAdd);
+      }
+
+      const relatedById = new Map(relatedExisting.map((f) => [f.id, f]));
+      const newIds: string[] = [];
+      const invalidated: string[] = [];
+      const rejected: Array<{ factId: string; op: string; reason: string }> = [];
+
+      // Guards: one fact per piece of news; drop restatements; never invalidate on a lossy replacement.
+      const userTexts = filtered.filter((e) => e.role === "user").map((e) => e.text);
+      const planned: Array<ReconciledAction & { meta: DraftMeta | null }> = [];
+      for (const item of dedupeBatch(actions)) {
+        const di = item.draft !== undefined && item.draft >= 0 && item.draft < drafts.length
+          ? item.draft
+          : drafts.findIndex((d) => d.text === item.text);
+        const m = di >= 0 ? meta[di]! : null;
+        if (item.op === "ADD" || item.supersedes.length === 0) {
+          planned.push({ ...item, supersedes: [], meta: m });
+          continue;
+        }
+        const olds = item.supersedes
+          .map((id) => relatedById.get(id) ?? this.getFact(id))
+          .filter((f): f is MemoryFact => !!f && f.invalidAt === null);
+        if (olds.length > 0 && olds.every((o) => isRestatement(o, item))) {
+          for (const o of olds) rejected.push({ factId: o.id, op: item.op, reason: "restatement" });
+          continue;
+        }
+        const keep: string[] = [];
+        for (const o of olds) {
+          const verdict = invalidationVerdict(o, item.op, item.text, sourceMessage(item.text, userTexts));
+          if (verdict === null) keep.push(o.id);
+          else rejected.push({ factId: o.id, op: item.op, reason: verdict });
+        }
+        planned.push({ ...item, op: keep.length ? item.op : "ADD", supersedes: keep, meta: m });
+      }
+      // Oldest statement first (insertion order of the new facts).
+      planned.sort((a, b) => (a.meta?.saidAt ?? "\uffff").localeCompare(b.meta?.saidAt ?? "\uffff"));
+
+      // Single atomic transaction for facts + supersedes + digest + run status
+      let digest: MorningMemoryDigest | null = null;
+      tx(this.db, () => {
+        for (const item of planned) {
+          const effTrust: Trust =
+            TRUST_RANK[item.trust] > TRUST_RANK[maxSessionTrust] ? maxSessionTrust : item.trust;
+          const allowedSupersedes: string[] = [];
+          for (const oldId of item.supersedes) {
+            const oldFact = relatedById.get(oldId) ?? this.getFact(oldId);
+            if (!oldFact || oldFact.invalidAt !== null) continue;
+            // Trust security guard: external provenance can NEVER supersede user/system facts
+            if (TRUST_RANK[effTrust] < TRUST_RANK[oldFact.provenance.trust]) continue;
+            allowedSupersedes.push(oldId);
+          }
+
+          const newId = `fact_${randomUUID().slice(0, 12)}`;
+          // A schedule whose end is already past when written is a past event, not something to archive at birth.
+          const timing = pastDueToEpisode(item.kind, item.expiresAt, now);
+          this.insertFactRowTx({
+            id: newId,
+            text: item.text,
+            validAt: nowIso,
+            invalidAt: null,
+            createdAt: nowIso,
+            provenance: { source: "dreaming", trust: effTrust },
+            inferred: item.inferred ? 1 : 0,
+            supersedes: allowedSupersedes,
+            runId,
+            kind: timing.kind,
+            expiresAt: timing.expiresAt,
+            archivedAt: null,
+            entities: item.entities,
+            tags: item.tags,
+            subject: item.meta?.subject ?? null,
+            aspect: item.meta?.aspect ?? null,
+            saidAt: item.meta?.saidAt ?? null,
+            sourceIds: item.meta?.sourceIds ?? [],
+          });
+          newIds.push(newId);
+          invalidated.push(...allowedSupersedes);
+        }
+
+        const createdFacts = this.hydrateMany(
+          newIds.length
+            ? (this.db
+                .prepare(
+                  `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids
+                   FROM facts WHERE id IN (${newIds.map(() => "?").join(",")})`,
+                )
+                .all(...newIds) as unknown as FactRow[])
+            : [],
+        );
+        const byNewId = new Map(createdFacts.map((f) => [f.id, f]));
+        const orderedNewFacts = newIds.map((id) => byNewId.get(id)!).filter(Boolean);
+
+        const digestFacts = pickDigestFacts(orderedNewFacts, 5);
+        digest =
+          digestFacts.length > 0
+            ? {
+                id: `digest_${runId}`,
+                date: localDate(now, opts.timeZone),
+                items: digestFacts.map((f, i) => ({ index: i + 1, factId: f.id, text: f.text })),
+              }
+            : null;
+        if (digest) {
+          this.db
+            .prepare("INSERT OR REPLACE INTO digests (id, date, items, created_at, run_id) VALUES (?, ?, ?, ?, ?)")
+            .run(digest.id, digest.date, JSON.stringify(digest.items), nowIso, runId);
+        }
+        this.db
+          .prepare("UPDATE dreaming_runs SET status = 'done', finished_at = ?, new_facts = ? WHERE id = ?")
+          .run(new Date().toISOString(), newIds.length, runId);
+      });
+
+      if (this.embedder) {
+        try {
+          await this.syncEmbeddings();
+        } catch (err) {
+          this.onDegrade?.("dreaming_embedder", err);
+        }
+      }
+
+      this.archiveExpiredFacts(now, opts.archiveAfterDays ?? 14);
+      this.rebuildDailyEntitySnapshot(now);
+      if (opts.clearStaging) this.clearStagingNotes();
+
+      const finalNewFacts = newIds.length > 0 ? [...this.getFactsMap(newIds).values()] : [];
+      return {
+        runId,
+        status: "done",
+        filteredEntries: filtered.length,
+        newFacts: finalNewFacts,
+        invalidatedFactIds: [...new Set(invalidated)],
+        rejectedInvalidations: rejected,
+        digest,
+      };
+    } catch (err) {
+      this.db
+        .prepare("UPDATE dreaming_runs SET status = 'failed', finished_at = ?, error = ? WHERE id = ?")
+        .run(new Date().toISOString(), err instanceof Error ? err.message : String(err), runId);
+      return {
+        runId,
+        status: "failed",
+        filteredEntries: filtered.length,
+        newFacts: [],
+        invalidatedFactIds: [],
+        digest: null,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  parseCorrection(text: string, digest: MorningMemoryDigest): MemoryCorrection[] {
+    return parseCorrection(text, digest);
+  }
+
+  async applyCorrection(c: MemoryCorrection, llm?: LlmPort): Promise<MemoryFact | null> {
+    const old = this.getFact(c.factId);
+    if (!old) return null;
+    const now = new Date().toISOString();
+
+    if (c.action === "invalidate") {
+      tx(this.db, () => {
+        this.db
+          .prepare("UPDATE facts SET invalid_at = ?, invalid_reason = ? WHERE id = ? AND invalid_at IS NULL")
+          .run(now, "user_invalidate", c.factId);
+        this.embCache.delete(c.factId);
+      });
+      return null;
+    }
+
+    let amendedText = c.text ?? old.text;
+    let entities = [...old.entities];
+    const tags = [...old.tags];
+
+    if (llm && c.amendPart) {
+      try {
+        const raw = await llm.complete({
+          system:
+            '你是记忆纠偏合并助手。给定原记忆、用户修正片段和旧实体，输出保留未改部分并替换已改部分的完整中文事实，及更新后的 Key 实体列表（不含纯数字/端口/价格）。只输出 JSON：{"text":"...","entities":["..."]}',
+          user: JSON.stringify({ oldText: old.text, userCorrection: c.amendPart, oldEntities: old.entities }),
+          json: true,
+        });
+        const parsed = JSON.parse(raw.trim().replace(/^```(?:json)?\s*|\s*```$/g, "")) as {
+          text?: unknown;
+          entities?: unknown;
+        };
+        if (typeof parsed.text === "string" && parsed.text.trim()) amendedText = parsed.text.trim();
+        if (Array.isArray(parsed.entities)) {
+          entities = parsed.entities.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+        }
+      } catch (err) {
+        this.onDegrade?.("correction_llm", err);
+      }
+    } else if (c.amendPart) {
+      amendedText = composeAmendText(old.text, c.amendPart, c.replaceFrom);
+    }
+
+    // Remove stale replaced tokens or value-like entities no longer present in amendedText
+    if (c.replaceFrom) {
+      const rfNorm = normKey(c.replaceFrom);
+      entities = entities.filter((e) => normKey(e) !== rfNorm);
+    }
+    entities = entities.filter((e) => !isValueLikeEntity(e));
+
+    const created = this.addFact({
+      text: amendedText,
+      validAt: now,
+      provenance: { ...c.provenance, trust: "user" },
+      inferred: false,
+      entities,
+      tags,
+      kind: old.kind,
+      expiresAt: old.expiresAt,
+      supersedes: [c.factId],
+    });
+    if (this.embedder) {
+      try {
+        await this.syncEmbeddings();
+      } catch (err) {
+        this.onDegrade?.("embedder", err);
+      }
+    }
+    return created;
+  }
+
+  // ───────────────────────── internals ─────────────────────────
+
+  private insertFactRowTx(row: {
+    id: string;
+    text: string;
+    validAt: string;
+    invalidAt: string | null;
+    createdAt: string;
+    provenance: NewFactInput["provenance"];
+    inferred: number;
+    supersedes: string[];
+    runId: string | null;
+    kind: FactKind;
+    expiresAt: string | null;
+    archivedAt: string | null;
+    entities: string[];
+    tags: string[];
+    subject?: string | null;
+    aspect?: string | null;
+    saidAt?: string | null;
+    sourceIds?: string[];
+  }): void {
+    if (row.supersedes.length) {
+      const closeStmt = this.db.prepare(
+        "UPDATE facts SET invalid_at = ?, invalidated_by = ?, invalid_reason = ? WHERE id = ? AND invalid_at IS NULL",
+      );
+      for (const oldId of row.supersedes) {
+        closeStmt.run(row.createdAt, row.id, "superseded", oldId);
+        this.embCache.delete(oldId);
+      }
+    }
+
+    const ins = this.db.prepare(
+      `INSERT INTO facts (id, text, valid_at, invalid_at, created_at, provenance, inferred, run_id, kind, expires_at, archived_at,
+                          subject, aspect, fact_key, said_at, source_ids)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const res = ins.run(
+      row.id,
+      row.text,
+      row.validAt,
+      row.invalidAt,
+      row.createdAt,
+      JSON.stringify(row.provenance),
+      row.inferred,
+      row.runId,
+      row.kind,
+      row.expiresAt,
+      row.archivedAt,
+      row.subject ?? null,
+      row.aspect ?? null,
+      factKey(row.subject, row.aspect),
+      row.saidAt ?? null,
+      row.sourceIds?.length ? JSON.stringify(row.sourceIds) : null,
+    );
+    const rid = Number(res.lastInsertRowid);
+
+    this.db.prepare("INSERT INTO facts_fts (rowid, text) VALUES (?, ?)").run(rid, row.text);
+
+    const entStmt = this.db.prepare("INSERT OR IGNORE INTO fact_entities (fact_id, entity, entity_key) VALUES (?, ?, ?)");
+    for (const e of row.entities) entStmt.run(row.id, e, normKey(e));
+
+    const tagStmt = this.db.prepare("INSERT OR IGNORE INTO fact_tags (fact_id, tag, tag_key) VALUES (?, ?, ?)");
+    for (const t of row.tags) tagStmt.run(row.id, t, normKey(t));
+  }
+
+  private ensureSnapshotLoaded(): void {
+    if (this.snapshotBaseText !== null) return;
+    const snap = this.db.prepare("SELECT value FROM meta_snapshots WHERE key = ?").get(SNAPSHOT_KEY) as
+      | { value: string }
+      | undefined;
+    if (snap) {
+      try {
+        const parsed = JSON.parse(snap.value) as {
+          text?: string;
+          staticKeys?: string[];
+          totalActiveEntityCount?: number;
+        };
+        this.snapshotBaseText = parsed.text ?? "";
+        this.staticEntityKeys = new Set(parsed.staticKeys ?? []);
+        this.totalActiveEntityCount = parsed.totalActiveEntityCount ?? this.staticEntityKeys.size;
+        const delta = this.db.prepare("SELECT value FROM meta_snapshots WHERE key = ?").get(DELTA_KEY) as
+          | { value: string }
+          | undefined;
+        if (delta) {
+          this.deltaEntities = JSON.parse(delta.value) as string[];
+          this.deltaEntityKeys = new Set(this.deltaEntities.map(normKey));
+        }
+        return;
+      } catch {
+        /* fall through to rebuild */
+      }
+    }
+    this.rebuildDailyEntitySnapshot();
+  }
+
+  private recordDeltaEntities(entities: string[]): void {
+    if (this.snapshotBaseText === null) return;
+    let added = false;
+    for (const e of entities) {
+      if (isValueLikeEntity(e)) continue;
+      const k = normKey(e);
+      if (this.staticEntityKeys.has(k) || this.deltaEntityKeys.has(k)) continue;
+      this.deltaEntityKeys.add(k);
+      this.deltaEntities.push(e);
+      this.totalActiveEntityCount++;
+      added = true;
+    }
+    if (added) {
+      this.db
+        .prepare("INSERT OR REPLACE INTO meta_snapshots (key, value, updated_at) VALUES (?, ?, ?)")
+        .run(DELTA_KEY, JSON.stringify(this.deltaEntities), new Date().toISOString());
+    }
+  }
+
+  private scopeSql(scope?: ScopeFilter, alias = "f"): string {
+    const clauses: string[] = [];
+    if (!scope?.includeInvalidated) clauses.push(`${alias}.invalid_at IS NULL`);
+    if (!scope?.includeArchived) clauses.push(`${alias}.archived_at IS NULL`);
+    return clauses.length > 0 ? clauses.join(" AND ") : "1=1";
+  }
+
+  private passesScope(fact: MemoryFact, scope?: ScopeFilter): boolean {
+    if (!scope?.includeInvalidated && fact.invalidAt !== null) return false;
+    if (!scope?.includeArchived && fact.archivedAt !== null) return false;
+    return true;
+  }
+
+  private fetchEntityMap(ids: string[]): Map<string, string[]> {
+    const map = new Map<string, string[]>();
+    for (let i = 0; i < ids.length; i += 400) {
+      const chunk = ids.slice(i, i + 400);
+      const ph = chunk.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(`SELECT fact_id, entity FROM fact_entities WHERE fact_id IN (${ph})`)
+        .all(...chunk) as unknown as Array<{ fact_id: string; entity: string }>;
+      for (const r of rows) {
+        let arr = map.get(r.fact_id);
+        if (!arr) {
+          arr = [];
+          map.set(r.fact_id, arr);
+        }
+        arr.push(r.entity);
+      }
+    }
+    return map;
+  }
+
+  private fetchTagMap(ids: string[]): Map<string, string[]> {
+    const map = new Map<string, string[]>();
+    for (let i = 0; i < ids.length; i += 400) {
+      const chunk = ids.slice(i, i + 400);
+      const ph = chunk.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(`SELECT fact_id, tag FROM fact_tags WHERE fact_id IN (${ph})`)
+        .all(...chunk) as unknown as Array<{ fact_id: string; tag: string }>;
+      for (const r of rows) {
+        let arr = map.get(r.fact_id);
+        if (!arr) {
+          arr = [];
+          map.set(r.fact_id, arr);
+        }
+        arr.push(r.tag);
+      }
+    }
+    return map;
+  }
+
+  private hydrateMany(rows: FactRow[]): MemoryFact[] {
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id);
+    const entMap = this.fetchEntityMap(ids);
+    const tagMap = this.fetchTagMap(ids);
+    return rows.map((row) => ({
+      id: row.id,
+      text: row.text,
+      validAt: row.valid_at,
+      invalidAt: row.invalid_at,
+      createdAt: row.created_at,
+      provenance: JSON.parse(row.provenance),
+      inferred: row.inferred === 1,
+      entities: entMap.get(row.id) ?? [],
+      tags: tagMap.get(row.id) ?? [],
+      kind: (row.kind as FactKind | null) ?? "fact",
+      expiresAt: row.expires_at,
+      archivedAt: row.archived_at,
+      rescuedCount: row.rescued_count ?? 0,
+      lastRecalledAt: row.last_recalled_at,
+      subject: row.subject,
+      aspect: row.aspect,
+      saidAt: row.said_at,
+      sourceIds: row.source_ids ? (JSON.parse(row.source_ids) as string[]) : [],
+    }));
+  }
+
+  private getFactsMap(ids: string[]): Map<string, MemoryFact> {
+    const out = new Map<string, MemoryFact>();
+    if (ids.length === 0) return out;
+    const uniq = [...new Set(ids)];
+    const allRows: FactRow[] = [];
+    for (let i = 0; i < uniq.length; i += 400) {
+      const chunk = uniq.slice(i, i + 400);
+      const ph = chunk.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(
+          `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids
+           FROM facts WHERE id IN (${ph})`,
+        )
+        .all(...chunk) as unknown as FactRow[];
+      allRows.push(...rows);
+    }
+    for (const f of this.hydrateMany(allRows)) out.set(f.id, f);
+    return out;
+  }
+
+  private passesTags(fact: MemoryFact, tagFilter: Set<string> | null): boolean {
+    if (!tagFilter) return true;
+    return fact.tags.some((t) => tagFilter.has(normKey(t)));
+  }
+
+  private getActiveOrScopedEmbeddings(model: string, scope?: ScopeFilter): Map<string, Float32Array> {
+    if (scope?.includeInvalidated || scope?.includeArchived) {
+      const rows = this.db
+        .prepare(
+          `SELECT e.fact_id, e.vec FROM fact_embeddings e
+           JOIN facts f ON f.id = e.fact_id
+           WHERE e.model = ? AND ${this.scopeSql(scope, "f")}`,
+        )
+        .all(model) as unknown as Array<{ fact_id: string; vec: Uint8Array }>;
+      const scopedMap = new Map<string, Float32Array>();
+      for (const r of rows) scopedMap.set(r.fact_id, decodeFloat32(r.vec));
+      return scopedMap;
+    }
+
+    if (!this.embCacheLoaded || this.embCacheModel !== model) {
+      this.embCache.clear();
+      const rows = this.db
+        .prepare(
+          `SELECT e.fact_id, e.vec FROM fact_embeddings e
+           JOIN facts f ON f.id = e.fact_id
+           WHERE e.model = ? AND f.invalid_at IS NULL AND f.archived_at IS NULL`,
+        )
+        .all(model) as unknown as Array<{ fact_id: string; vec: Uint8Array }>;
+      for (const r of rows) this.embCache.set(r.fact_id, decodeFloat32(r.vec));
+      this.embCacheModel = model;
+      this.embCacheLoaded = true;
+    }
+    return this.embCache;
+  }
+
+  private fuseCandidatesRrf(
+    lexRanked: Array<{ fact: MemoryFact; score: number }>,
+    vecRanked: Array<{ fact: MemoryFact; score: number }>,
+    hop1Facts: MemoryFact[],
+    poolLimit: number,
+  ): RecallHit[] {
+    const RRF_K = 40;
+    const pool = new Map<string, RecallHit>();
+    const ensure = (fact: MemoryFact): RecallHit => {
+      let hit = pool.get(fact.id);
+      if (!hit) {
+        hit = { fact, score: 0, lexicalScore: 0, vectorScore: 0, rerankScore: null, via: [] };
+        pool.set(fact.id, hit);
+      }
+      return hit;
+    };
+
+    lexRanked.forEach((item, rank) => {
+      const h = ensure(item.fact);
+      h.lexicalScore = item.score;
+      h.score += 1 / (RRF_K + rank + 1);
+      if (!h.via.includes("lexical")) h.via.push("lexical");
+    });
+
+    vecRanked.forEach((item, rank) => {
+      const h = ensure(item.fact);
+      h.vectorScore = item.score;
+      h.score += 1.2 / (RRF_K + rank + 1);
+      if (!h.via.includes("vector")) h.via.push("vector");
+    });
+
+    hop1Facts.forEach((fact, rank) => {
+      const h = ensure(fact);
+      h.score += 0.35 / (RRF_K + rank + 1);
+      if (!h.via.includes("hop1")) h.via.push("hop1");
+    });
+
+    return [...pool.values()].sort((a, b) => b.score - a.score).slice(0, poolLimit);
+  }
+
+  private filterHybridFallback(candidates: RecallHit[], vectorFloor: number, limit: number): RecallHit[] {
+    return candidates
+      .filter((c) => c.lexicalScore >= 2 || c.vectorScore >= Math.max(vectorFloor + 0.08, 0.42))
+      .slice(0, limit);
+  }
+
+  private lexicalSearch(
+    query: string,
+    tagFilter: Set<string> | null,
+    topK: number,
+    scope?: ScopeFilter,
+  ): Array<{ fact: MemoryFact; score: number }> {
+    const g = buildGrams(query);
+    if (g.fts.length === 0 && g.like.length === 0) return [];
+
+    const scopeCond = this.scopeSql(scope, "f");
+    const candidateIds = new Set<string>();
+
+    if (g.fts.length > 0) {
+      try {
+        const rows = this.db
+          .prepare(
+            `SELECT f.id FROM facts_fts fts
+             JOIN facts f ON f.rid = fts.rowid
+             WHERE facts_fts MATCH ? AND ${scopeCond}
+             LIMIT 40`,
+          )
+          .all(ftsExpr(g.fts)) as unknown as Array<{ id: string }>;
+        for (const r of rows) candidateIds.add(r.id);
+      } catch {
+        /* ignore malformed FTS query */
+      }
+    }
+
+    if (g.like.length > 0) {
+      const likeStmt = this.db.prepare(
+        `SELECT id FROM facts f WHERE ${scopeCond} AND lower(text) LIKE ? ESCAPE '\\' LIMIT 30`,
+      );
+      const entStmt = this.db.prepare(
+        `SELECT DISTINCT fe.fact_id AS id FROM fact_entities fe
+         JOIN facts f ON f.id = fe.fact_id
+         WHERE ${scopeCond} AND fe.entity_key LIKE ? ESCAPE '\\' LIMIT 20`,
+      );
+      for (const gram of g.like) {
+        const pat = `%${escapeLike(gram)}%`;
+        for (const r of likeStmt.all(pat) as unknown as Array<{ id: string }>) candidateIds.add(r.id);
+        for (const r of entStmt.all(pat) as unknown as Array<{ id: string }>) candidateIds.add(r.id);
+      }
+    }
+
+    if (candidateIds.size === 0) return [];
+    const factMap = this.getFactsMap([...candidateIds]);
+    const scored: Array<{ fact: MemoryFact; score: number }> = [];
+    for (const f of factMap.values()) {
+      if (!this.passesScope(f, scope) || !this.passesTags(f, tagFilter)) continue;
+      const haystack = `${f.text} ${f.entities.join(" ")}`;
+      const sc = scoreText(haystack, g);
+      if (sc >= 1) scored.push({ fact: f, score: sc });
+    }
+    return scored.sort((a, b) => b.score - a.score).slice(0, topK);
+  }
+
+  private async vectorSearch(
+    query: string,
+    tagFilter: Set<string> | null,
+    topK: number,
+    floor: number,
+    scope?: ScopeFilter,
+  ): Promise<Array<{ fact: MemoryFact; score: number }>> {
+    if (!this.embedder) return [];
+    const [qVec] = await this.embedQueries([query]);
+    if (!qVec) return [];
+
+    const embMap = this.getActiveOrScopedEmbeddings(this.embedder.model, scope);
+    const rawHits: Array<{ factId: string; score: number }> = [];
+    for (const [factId, vec] of embMap.entries()) {
+      const sim = cosineSimilarity(qVec, vec);
+      if (sim >= floor) rawHits.push({ factId, score: sim });
+    }
+    rawHits.sort((a, b) => b.score - a.score);
+
+    const slice = rawHits.slice(0, topK * 3);
+    const factMap = this.getFactsMap(slice.map((x) => x.factId));
+    const scored: Array<{ fact: MemoryFact; score: number }> = [];
+    for (const r of slice) {
+      const f = factMap.get(r.factId);
+      if (!f || !this.passesScope(f, scope) || !this.passesTags(f, tagFilter)) continue;
+      scored.push({ fact: f, score: r.score });
+      if (scored.length >= topK) break;
+    }
+    return scored;
+  }
+
+  private expandOneHop(
+    seedIds: string[],
+    tagFilter: Set<string> | null,
+    limit: number,
+    scope?: ScopeFilter,
+  ): MemoryFact[] {
+    if (seedIds.length === 0) return [];
+    const seen = new Set(seedIds);
+    const placeholders = seedIds.map(() => "?").join(",");
+    const scopeCond = this.scopeSql(scope, "f");
+
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT fe2.fact_id AS id, fe2.entity_key AS entity_key
+         FROM fact_entities fe1
+         JOIN fact_entities fe2 ON fe1.entity_key = fe2.entity_key
+         JOIN facts f ON f.id = fe2.fact_id
+         WHERE fe1.fact_id IN (${placeholders})
+           AND ${scopeCond}`,
+      )
+      .all(...seedIds) as unknown as Array<{ id: string; entity_key: string }>;
+
+    const matchedKeys = [...new Set(rows.map((r) => r.entity_key))];
+    if (matchedKeys.length === 0) return [];
+
+    // Hub-node IDF weighting: 1 / log2(2 + degree) penalizes mega-hubs
+    const degMap = new Map<string, number>();
+    for (let i = 0; i < matchedKeys.length; i += 400) {
+      const chunk = matchedKeys.slice(i, i + 400);
+      const ph = chunk.map(() => "?").join(",");
+      const degRows = this.db
+        .prepare(
+          `SELECT fe.entity_key, COUNT(*) AS cnt
+           FROM fact_entities fe
+           JOIN facts f ON f.id = fe.fact_id
+           WHERE fe.entity_key IN (${ph}) AND ${scopeCond}
+           GROUP BY fe.entity_key`,
+        )
+        .all(...chunk) as unknown as Array<{ entity_key: string; cnt: number }>;
+      for (const d of degRows) degMap.set(d.entity_key, d.cnt);
+    }
+
+    const scoreById = new Map<string, number>();
+    for (const r of rows) {
+      if (seen.has(r.id)) continue;
+      const deg = degMap.get(r.entity_key) ?? 1;
+      const weight = 1 / Math.log2(2 + deg);
+      scoreById.set(r.id, (scoreById.get(r.id) ?? 0) + weight);
+    }
+
+    const rankedIds = [...scoreById.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit * 3)
+      .map(([id]) => id);
+    if (rankedIds.length === 0) return [];
+
+    const factMap = this.getFactsMap(rankedIds);
+    const out: MemoryFact[] = [];
+    for (const id of rankedIds) {
+      const f = factMap.get(id);
+      if (!f || !this.passesScope(f, scope) || !this.passesTags(f, tagFilter)) continue;
+      out.push(f);
+      if (out.length >= limit) break;
+    }
+    return out;
+  }
+}

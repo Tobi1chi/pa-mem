@@ -1,0 +1,9 @@
+{
+  "name": "@pa-mem/core",
+  "version": "0.1.0",
+  "description": "pa-mem core: memory store, recall, planner prompt, Dreaming, memory tools. No vendor or host code.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=24.9.0" },
+  "exports": { ".": "./src/index.ts", "./dream-guards": "./src/dream-guards.ts" }
+}

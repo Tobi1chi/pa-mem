@@ -1,0 +1,21 @@
+# pa-memory layer for a DSH profile (apply after the base profile). Keys come from the environment
+# (BAILIAN_API_KEY, OPENAI_API_KEY); everything here can also be set as plain values.
+- insert:
+    - id: pa-memory
+      name: './src/plugin.ts'
+      config:
+        dbPath: !!js process.env.PA_MEMORY_DB
+        dayLogPath: !!js process.env.PA_DAYLOG
+        maxStaticEntities: !!js Number(process.env.PA_MAX_STATIC_ENTITIES ?? 400)
+        limit: 5
+        autoRecall: !!js process.env.PA_AUTO_RECALL !== '0'
+        guide: !!js process.env.PA_GUIDE !== '0'
+        persona: !!js process.env.PA_PERSONA === '1'
+        feedback: !!js process.env.PA_FEEDBACK !== '0'
+        staging: !!js process.env.PA_STAGING !== '0'
+        bailianBaseUrl: !!js process.env.PA_BAILIAN_BASE
+        embedUrl: !!js process.env.PA_EMBED_URL
+        embedModel: !!js process.env.PA_EMBED_MODEL
+        embedInstruct: !!js process.env.PA_EMBED_INSTRUCT
+        chatProvider: !!js process.env.PA_CHAT_PROVIDER ?? 'bailian'
+        chatModel: !!js process.env.PA_CHAT_MODEL

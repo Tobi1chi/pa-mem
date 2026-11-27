@@ -1,0 +1,10 @@
+{
+  "name": "@pa-mem/providers",
+  "version": "0.1.0",
+  "description": "pa-mem providers: Bailian (DashScope) and OpenAI-compatible embedding, rerank and chat clients.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=24.9.0" },
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": { "@pa-mem/core": "0.1.0" }
+}

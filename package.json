@@ -1,0 +1,19 @@
+{
+  "name": "pa-mem",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Long-term personal memory for agents: SQLite store, planned hybrid recall with rerank, nightly Dreaming.",
+  "license": "MIT",
+  "engines": { "node": ">=24.9.0" },
+  "workspaces": ["packages/core", "packages/providers", "packages/dsh"],
+  "scripts": {
+    "test": "node --test packages/*/test/*.test.ts",
+    "typecheck": "tsc -p .",
+    "pack:dsh": "node scripts/pack-dsh-bundle.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
