@@ -53,30 +53,42 @@ npm run pack:dsh -- ./dist/pa-memory-bundle
 ```
 
 这会生成一个自包含的 bundle 目录：插件和 Dreaming 命令，旁边带着 core 和 providers 的副本。把它链接进 DSH profile 的 `node_modules`，再应用其中的 `cordis.patch.yml`。插件会做三件事：
-- 有相关记忆时，在用户消息后追加 `<pa-memory-recall>`。
-- 注册 `memory_deep_search` / `memory_feedback` 两个工具。
-- 轮末写当日便签和对话日志。
+- 所有会话都可以自动召回。默认由用户消息和 pa-agentmsg 收件箱批次触发，命中时在当前消息后追加 `<pa-memory-recall>`。
+- 所有会话都可以用 `memory_deep_search` 查长期记忆和当日便签。只有主会话可以用 `memory_feedback`。
+- 主会话在轮末把用户文本写入当日便签。启用原始日志后，用户消息、PA 正文、工具调用和结果会随 DSH 事件逐条写入，包括没有用户消息的轮次。
 
 配置从环境变量读：
 
 | 变量 | 含义（默认值） |
 |---|---|
-| `BAILIAN_API_KEY` | 必填；走注入密钥的中转时可以填占位值 |
+| `BAILIAN_API_KEY` | 使用百炼的向量、重排或对话模型时填写。通过注入密钥的中转时可以填占位值 |
 | `PA_MEMORY_DB` | 记忆库路径 |
-| `PA_DAYLOG` | 给 Dreaming 用的 JSONL 对话日志（不设就不写日志） |
+| `PA_DAYLOG_DIR` | 插件的原始日志目录，设置后开始记录。Dreaming 默认读取 `<dir>/daylog`，也可用此变量指定 |
+| `PA_DAYLOG_KEEP_DAYS`、`PA_DAYLOG_MAX_MB` | 保留窗口和大小上限，默认 3 个本地日期、200 MiB。各自设为 `0` 可取消相应限制 |
+| `PA_DAYLOG_REPLY_TOOLS` | Dreaming 的用户可见回复工具名，逗号分隔，默认 `im_send` |
+| `TZ` | 日志分日和 Dreaming 使用的时区，默认 `Asia/Shanghai` |
+| `PA_MAIN_SESSION` | 可写会话的 DSH session ID，默认 `pa-main`。显式设为空字符串时，所有会话都可以写入和使用反馈工具 |
 | `PA_AUTO_RECALL`、`PA_GUIDE`、`PA_FEEDBACK`、`PA_STAGING` | 设为 `0` 关闭对应功能（默认都开） |
 | `PA_PERSONA` | 设为 `1` 加上「小拾」人设段落（默认关） |
 | `PA_BAILIAN_BASE` | 把百炼请求发到这个地址 |
 | `PA_EMBED_URL`、`PA_EMBED_MODEL`、`PA_EMBED_INSTRUCT` | 改用本地 OpenAI 兼容的向量模型 |
+| `PA_RERANK_URL`、`PA_RERANK_MODEL` | 改用兼容的重排端点，例如本地 llama-server 的 `/rerank`。默认模型名为 `qwen3-reranker:4b-q8_0` |
 | `PA_CHAT_PROVIDER`、`PA_CHAT_MODEL`、`OPENAI_API_KEY` | 规划器和 Dreaming 用的对话模型（默认 `bailian` 的 qwen3.8-flash） |
+| `PA_CHAT_URL`、`PA_CHAT_API_KEY` | `PA_CHAT_PROVIDER=openai` 时改用其他 OpenAI 兼容的对话端点（例如 `https://api.deepseek.com/chat/completions`）和它的 key。不填 key 就用 `OPENAI_API_KEY` |
 
-每晚（比如用 cron）对记忆库所在目录跑一次 Dreaming。它读取 `<dir>/day.jsonl` 和 `<dir>/mem.db`：
+在 Cordis 中可以用字符串数组 `recallKinds` 指定召回来源，默认值为 `["user", "pa-agentmsg"]`。同一步里用户文本排在前面，含收件箱批次的查询最多取 2000 字符。向量和重排都用本地端点、对话选择 `openai` 时，可以省略百炼配置。
+
+日志按本地日期写到 `YYYY-MM-DD.jsonl`，目录权限为 `0700`，文件为 `0600`。Cordis 的 `dayLog.keepDays` 和 `dayLog.maxMB` 控制插件侧清理。跨天和 Dreaming 成功后执行清理。按天只清理已处理的日志，超出总量时从最早的文件开始清理，丢弃未处理文件会记录警告。
+
+每晚（例如用 cron）对记忆库目录运行 Dreaming，库文件是 `<dir>/mem.db`。
 
 ```bash
 node dist/pa-memory-bundle/dream.ts /path/to/store-dir
 ```
 
-向量模型的配置必须和插件写这个库时用的一致。
+Dreaming 在日志目录的 `.dreamed.json` 里记录各文件已处理的字节位置。每次读取新增完整行，成功后更新进度。Stage 1 使用用户原文、成功的回复工具消息，以及最近 10 条已处理的用户和 PA 发言作为上下文。收件箱和其他工具的内容保存在原始日志中。
+
+`<dir>/day.jsonl` 仍可按旧格式处理。有两种日志时会各跑一遍，字节进度和环形清理仅作用于新的日志目录。向量模型的配置必须和插件写这个库时用的一致。Dreaming 只需要向量和对话模型的配置。
 
 ### 开发
 

@@ -224,7 +224,8 @@ export interface RerankerPort {
 }
 
 export interface LlmPort {
-  complete(req: { system: string; user: string; json?: boolean }): Promise<string>;
+  /** reason: let the model think briefly first (for judgement calls where latency does not matter). */
+  complete(req: { system: string; user: string; json?: boolean; reason?: boolean }): Promise<string>;
 }
 
 export function isTrust(x: unknown): x is Trust {

@@ -125,7 +125,7 @@ describe("staging and Dreaming prompt", () => {
     assert.equal(payload.today, "2026-03-02 02:00 周一");
     assert.equal(payload.conversation[0].time, "2026-03-02 01:10 周一");
     assert.ok([...payload.conversation[1].text].length < 160);
-    assert.match(p.system, /只记录用户（role=user）今天亲口陈述的新信息/);
+    assert.match(p.system, /只写他说过或确认过的/);
   });
 });
 

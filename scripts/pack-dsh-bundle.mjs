@@ -23,10 +23,11 @@ const copyDir = (from, to, toCore, toProviders) => {
 }
 copyDir(join(pkgs, 'core/src'), join(out, 'core'), './index.ts', '../providers/index.ts')
 copyDir(join(pkgs, 'providers/src'), join(out, 'providers'), '../core/index.ts', './index.ts')
-for (const f of ['plugin.ts', 'prestep.ts']) {
+for (const f of ['plugin.ts', 'prestep.ts', 'daylog.ts', 'daylog-entries.ts']) {
   writeFileSync(join(out, f), rewrite(readFileSync(join(pkgs, 'dsh/src', f), 'utf8'), './core/index.ts', './providers/index.ts'))
 }
-writeFileSync(join(out, 'dream.ts'), rewrite(readFileSync(join(pkgs, 'dsh/bin/dream.ts'), 'utf8'), './core/index.ts', './providers/index.ts'))
+writeFileSync(join(out, 'dream.ts'), rewrite(readFileSync(join(pkgs, 'dsh/bin/dream.ts'), 'utf8'), './core/index.ts', './providers/index.ts')
+  .replaceAll('from "../src/daylog', 'from "./daylog'))
 const patch = opt('patch') ? readFileSync(resolve(opt('patch')), 'utf8') : readFileSync(join(pkgs, 'dsh/cordis.patch.yml'), 'utf8').replace("'./src/plugin.ts'", "'./plugin.ts'")
 writeFileSync(join(out, 'cordis.patch.yml'), patch)
 const dshPkg = JSON.parse(readFileSync(join(pkgs, 'dsh/package.json'), 'utf8'))

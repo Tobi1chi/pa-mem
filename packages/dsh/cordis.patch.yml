@@ -5,7 +5,10 @@
       name: './src/plugin.ts'
       config:
         dbPath: !!js process.env.PA_MEMORY_DB
-        dayLogPath: !!js process.env.PA_DAYLOG
+        dayLogDir: !!js process.env.PA_DAYLOG_DIR
+        dayLog:
+          keepDays: !!js Number(process.env.PA_DAYLOG_KEEP_DAYS ?? 3)
+          maxMB: !!js Number(process.env.PA_DAYLOG_MAX_MB ?? 200)
         maxStaticEntities: !!js Number(process.env.PA_MAX_STATIC_ENTITIES ?? 400)
         limit: 5
         autoRecall: !!js process.env.PA_AUTO_RECALL !== '0'
@@ -13,9 +16,13 @@
         persona: !!js process.env.PA_PERSONA === '1'
         feedback: !!js process.env.PA_FEEDBACK !== '0'
         staging: !!js process.env.PA_STAGING !== '0'
+        mainSessionId: !!js process.env.PA_MAIN_SESSION ?? 'pa-main'
         bailianBaseUrl: !!js process.env.PA_BAILIAN_BASE
         embedUrl: !!js process.env.PA_EMBED_URL
         embedModel: !!js process.env.PA_EMBED_MODEL
         embedInstruct: !!js process.env.PA_EMBED_INSTRUCT
+        rerankUrl: !!js process.env.PA_RERANK_URL
+        rerankModel: !!js process.env.PA_RERANK_MODEL
         chatProvider: !!js process.env.PA_CHAT_PROVIDER ?? 'bailian'
         chatModel: !!js process.env.PA_CHAT_MODEL
+        chatUrl: !!js process.env.PA_CHAT_URL

@@ -11,6 +11,7 @@ import { composeAmendText, parseCorrection } from "./correction.ts";
 import { dedupeBatch, invalidationVerdict, isRestatement, localDate, pastDueToEpisode, sourceMessage, userOnlyAsked } from "./dream-guards.ts";
 import {
   buildDraftDreamingPrompt,
+  hasReplyToAssistant,
   buildReconcileDreamingPrompt,
   filterSessionForDreaming,
   isOnlySmalltalk,
@@ -1448,13 +1449,16 @@ export class PaMemory {
     entries: SessionEntry[],
     llm: LlmPort,
     now = new Date(),
-    opts: { clearStaging?: boolean; archiveAfterDays?: number; timeZone?: string } = {},
+    opts: { clearStaging?: boolean; archiveAfterDays?: number; timeZone?: string; earlierContext?: SessionEntry[] } = {},
   ): Promise<DreamingRunSummary> {
     const runId = `dream_${randomUUID().slice(0, 10)}`;
     const nowIso = now.toISOString();
     const filtered = filterSessionForDreaming(entries);
+    const earlier = filterSessionForDreaming(opts.earlierContext ?? []);
+    const onlySmalltalk = isOnlySmalltalk(filtered);
+    const answered = onlySmalltalk && opts.earlierContext !== undefined && hasReplyToAssistant(filtered, earlier);
 
-    if (filtered.length === 0 || isOnlySmalltalk(filtered) || userOnlyAsked(filtered)) {
+    if (filtered.length === 0 || (onlySmalltalk && !answered) || userOnlyAsked(filtered)) {
       this.db
         .prepare("INSERT INTO dreaming_runs (id, status, started_at, finished_at, consolidated, new_facts) VALUES (?, 'empty', ?, ?, ?, 0)")
         .run(runId, nowIso, nowIso, filtered.length);
@@ -1497,9 +1501,16 @@ export class PaMemory {
       const maxSessionTrust: Trust = hasExternalOnly ? "external" : "user";
 
       // Stage 1: Draft extract. Stage 1 sees the names of existing fact keys (no fact text) so it reuses them.
-      const draftPrompt = buildDraftDreamingPrompt(filtered, { now, timeZone: opts.timeZone, knownKeys: this.listKnownKeys() });
-      const rawDrafts = await llm.complete({ system: draftPrompt.system, user: draftPrompt.user, json: true });
-      const drafts = parseDraftDreamingOutput(rawDrafts);
+      const draftPrompt = buildDraftDreamingPrompt(filtered, {
+        now, timeZone: opts.timeZone, knownKeys: this.listKnownKeys(),
+        earlierContext: opts.earlierContext === undefined ? undefined : earlier,
+      });
+      const rawDrafts = await llm.complete({ system: draftPrompt.system, user: draftPrompt.user, json: true, reason: true });
+      let drafts = parseDraftDreamingOutput(rawDrafts);
+      if (earlier.length) {
+        const userIds = new Set(filtered.flatMap((entry, i) => entry.role === "user" ? [`m${i + 1}`] : []));
+        drafts = drafts.filter(draft => draft.src.some(id => userIds.has(id)));
+      }
 
       if (drafts.length === 0) {
         const fin = new Date().toISOString();

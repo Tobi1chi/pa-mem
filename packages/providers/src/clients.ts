@@ -217,11 +217,12 @@ export function createBailianChatLlm(opts: BailianChatOptions): LlmPort {
       };
       if (opts.dialect === "openai") {
         if (opts.temperature !== undefined) body.temperature = opts.temperature;
-        if (opts.reasoningEffort) body.reasoning_effort = opts.reasoningEffort;
+        const effort = req.reason && (opts.reasoningEffort ?? "none") === "none" ? "low" : opts.reasoningEffort;
+        if (effort) body.reasoning_effort = effort;
       } else {
         body.temperature = temperature;
         // qwen3.x models think by default (~4x latency); keep it off unless a caller opts in.
-        body.enable_thinking = opts.enableThinking ?? false;
+        body.enable_thinking = req.reason || (opts.enableThinking ?? false);
       }
       if (req.json) body.response_format = { type: "json_object" };
       const json = (await fetchJsonWithRetry(

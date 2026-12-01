@@ -50,30 +50,42 @@ npm run pack:dsh -- ./dist/pa-memory-bundle
 ```
 
 This writes a self-contained bundle directory: the plugin and the Dreaming CLI, with core and providers vendored next to them. Link it into a DSH profile's `node_modules` and apply its `cordis.patch.yml`. The plugin does three things:
-- On a hit, it appends `<pa-memory-recall>` after the user's message.
-- It registers the `memory_deep_search` and `memory_feedback` tools.
-- At turn end, it writes the same-day note and the day log.
+- All sessions can use automatic recall. User messages and pa-agentmsg inbox batches trigger it by default. A hit appends `<pa-memory-recall>` after the current messages.
+- All sessions can use `memory_deep_search` to look up long-term memory and same-day notes. Only the main session can use `memory_feedback`.
+- At turn end, the main session writes user text to same-day notes. With raw logging enabled, incoming messages, assistant text, tool calls, and results are appended as DSH events occur, including turns without a user message.
 
 It reads its settings from the environment:
 
 | Variable | Meaning (default) |
 |---|---|
-| `BAILIAN_API_KEY` | required; with a key-injecting relay it may be a dummy |
+| `BAILIAN_API_KEY` | needed for any Bailian embedding, rerank, or chat model. A key-injecting relay can use a placeholder |
 | `PA_MEMORY_DB` | store path |
-| `PA_DAYLOG` | JSONL day log for Dreaming (unset: no day log) |
+| `PA_DAYLOG_DIR` | Setting this enables raw logging in the plugin. Dreaming reads this directory and defaults to `<dir>/daylog` |
+| `PA_DAYLOG_KEEP_DAYS`, `PA_DAYLOG_MAX_MB` | Retention window and size cap. Defaults are 3 local dates and 200 MiB. Set either to `0` to remove that limit |
+| `PA_DAYLOG_REPLY_TOOLS` | Comma-separated names of the tools Dreaming treats as user-visible replies. Defaults to `im_send` |
+| `TZ` | Time zone for log dates and Dreaming. Defaults to `Asia/Shanghai` |
+| `PA_MAIN_SESSION` | DSH session ID with write access, default `pa-main`. An explicit empty string enables writes and feedback for every session |
 | `PA_AUTO_RECALL`, `PA_GUIDE`, `PA_FEEDBACK`, `PA_STAGING` | `0` turns each off (all on) |
 | `PA_PERSONA` | `1` adds the 小拾 persona section (off) |
 | `PA_BAILIAN_BASE` | send Bailian calls to this base URL |
 | `PA_EMBED_URL`, `PA_EMBED_MODEL`, `PA_EMBED_INSTRUCT` | use a local OpenAI-compatible embedder |
+| `PA_RERANK_URL`, `PA_RERANK_MODEL` | use a compatible rerank endpoint, such as a local llama-server `/rerank`. The default model name is `qwen3-reranker:4b-q8_0` |
 | `PA_CHAT_PROVIDER`, `PA_CHAT_MODEL`, `OPENAI_API_KEY` | planner / Dreaming chat model (`bailian`, qwen3.8-flash) |
+| `PA_CHAT_URL`, `PA_CHAT_API_KEY` | With `PA_CHAT_PROVIDER=openai`, another OpenAI-compatible chat endpoint (e.g. `https://api.deepseek.com/chat/completions`) and its key; the key defaults to `OPENAI_API_KEY` |
 
-Run Dreaming nightly (for example from cron) on the store's directory. It reads `<dir>/day.jsonl` and `<dir>/mem.db`:
+Set the `recallKinds` string array in the Cordis config to choose which sources trigger recall. It defaults to `["user", "pa-agentmsg"]`. User text comes first when both sources arrive in one step. A query with an inbox batch is capped at 2,000 characters. Bailian settings can be omitted when both embedding and rerank use local endpoints and chat uses `openai`.
+
+The plugin writes a `YYYY-MM-DD.jsonl` file per local date. The directory mode is `0700` and the file mode is `0600`. Set `dayLog.keepDays` and `dayLog.maxMB` in Cordis to configure plugin-side retention. Cleanup runs at date rollover and after a successful Dreaming run. Age-based cleanup removes processed files. Size-based cleanup starts with the oldest file and logs a warning when it discards unprocessed records.
+
+Run Dreaming nightly (for example from cron) on the store's directory. The database is `<dir>/mem.db`.
 
 ```bash
 node dist/pa-memory-bundle/dream.ts /path/to/store-dir
 ```
 
-The embedder settings must match the ones the plugin used for that store.
+Dreaming reads new complete lines and saves byte offsets in the log directory's `.dreamed.json` after success. Stage 1 sees user text and successful user-visible replies, with up to 10 previously processed user or assistant messages for context. Inbox and other tool content is kept in the raw log.
+
+`<dir>/day.jsonl` still works with the legacy format. When both formats exist, Dreaming processes them separately. Byte offsets and retention apply to the new log directory. The embedder settings must match the ones the plugin used for that store. Dreaming only uses the embedding and chat settings.
 
 ### Development
 
