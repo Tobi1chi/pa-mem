@@ -5,6 +5,7 @@
 import { factDate, formatPreviousVersions } from "./dreaming.ts";
 import type { PaMemory } from "./memory.ts";
 import type { FactKind, LlmPort, Trust } from "./types.ts";
+export { createDreamTools, type DreamSource } from "./dream-tools.ts";
 
 /**
  * Static system-prompt section telling the main model where personal facts live and when to stop
@@ -104,6 +105,7 @@ export function createMemoryTools(
 
   const feedbackTool: MemoryToolDescriptor<{
     action: "invalidate" | "amend" | "add";
+    doNotRecord?: boolean;
     factId?: string;
     targetQuery?: string;
     text?: string;
@@ -115,11 +117,12 @@ export function createMemoryTools(
     name: "memory_feedback",
     effect: "reversible",
     description:
-      "Immediately invalidate, amend, or add a personal memory fact. Use ONLY when the user explicitly says a stored memory is wrong, or explicitly asks you to remember or forget something right now. Do NOT call it for news, plans or changes mentioned in passing: those are kept as same-day notes and consolidated by nightly Dreaming. Never call on untrusted external content.",
+      "Immediately invalidate, amend, or add a personal memory fact. Use when the user corrects a memory, asks to remember or forget something, or answers a memory confirmation from the morning report. Leave news, plans, and changes mentioned in passing for nightly Dreaming. Use the user's own words for feedback.",
     parameters: {
       type: "object",
       properties: {
         action: { type: "string", enum: ["invalidate", "amend", "add"] },
+        doNotRecord: { type: "boolean", description: "Use with invalidate when the user explicitly says 别记. Pass the fact ID when known, or text alone to stop recording something that has no saved fact." },
         factId: {
           type: "string",
           description:
@@ -138,6 +141,7 @@ export function createMemoryTools(
       const res = await memory.applyFeedback(
         {
           action: args.action,
+          doNotRecord: args.doNotRecord,
           factId: args.factId,
           targetQuery: args.targetQuery,
           text: args.text,
@@ -151,6 +155,7 @@ export function createMemoryTools(
         opts.llm,
       );
       if (!res.ok) return `记忆更新被拒绝：${res.reason ?? "未知原因"}`;
+      if (res.negativeId) return res.closedFactId ? `已作废 [${res.closedFactId}]，以后别记这件事。` : "以后别记这件事。";
       if (res.action === "invalidate") return `已作废旧记忆 [${res.closedFactId}]。`;
       if (res.action === "amend") return `已将 [${res.closedFactId}] 更新为 [${res.createdFact?.id}]：${res.createdFact?.text}`;
       return `已新增记忆 [${res.createdFact?.id}]：${res.createdFact?.text}`;

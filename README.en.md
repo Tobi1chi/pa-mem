@@ -61,7 +61,7 @@ It reads its settings from the environment:
 | `BAILIAN_API_KEY` | needed for any Bailian embedding, rerank, or chat model. A key-injecting relay can use a placeholder |
 | `PA_MEMORY_DB` | store path |
 | `PA_DAYLOG_DIR` | Setting this enables raw logging in the plugin. Dreaming reads this directory and defaults to `<dir>/daylog` |
-| `PA_DAYLOG_KEEP_DAYS`, `PA_DAYLOG_MAX_MB` | Retention window and size cap. Defaults are 3 local dates and 200 MiB. Set either to `0` to remove that limit |
+| `PA_DAYLOG_KEEP_DAYS`, `PA_DAYLOG_MAX_MB` | Retention window and size cap. Defaults are 365 local dates and 200 MiB. Set either to `0` to remove that limit |
 | `PA_DAYLOG_REPLY_TOOLS` | Comma-separated names of the tools Dreaming treats as user-visible replies. Defaults to `im_send` |
 | `TZ` | Time zone for log dates and Dreaming. Defaults to `Asia/Shanghai` |
 | `PA_MAIN_SESSION` | DSH session ID with write access, default `pa-main`. An explicit empty string enables writes and feedback for every session |

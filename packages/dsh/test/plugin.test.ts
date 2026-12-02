@@ -23,15 +23,18 @@ type When = (context: typeof main | { agent?: undefined }) => boolean;
 function fixture(t: TestContext, overrides: Partial<Config> = {}) {
   const temp = mkdtempDisposableSync(join(tmpdir(), "pa-mem-dsh-test-"));
   const dbPath = join(temp.path, "mem.db"), dayLogDir = join(temp.path, "daylog");
-  const listeners = new Map<string, (...args: any[]) => any>();
+  const listeners = new Map<string, ((...args: any[]) => any)[]>();
+  const cleanups: (() => Promise<void>)[] = [];
   const tools = new Map<string, { tool: Tool; when?: When }>();
   let prepend: boolean | undefined;
-  const ctx: Pick<Context, "on" | "tools"> & { systemPrompt: Pick<Context["systemPrompt"], "section"> } = {
+  const ctx: Pick<Context, "on" | "tools" | "provide" | "effect"> & { systemPrompt: Pick<Context["systemPrompt"], "section"> } = {
     on(event, listener, options) {
-      listeners.set(event, listener);
+      listeners.set(event, [...(listeners.get(event) ?? []), listener]);
       if (event === "agent/pre-step") prepend = options?.prepend;
       return () => { listeners.delete(event); };
     },
+    provide() {},
+    effect(setup) { const cleanup = setup(); cleanups.push(cleanup); return cleanup; },
     tools: {
       register(definition, options) {
         const tool = definition as Tool;
@@ -52,18 +55,21 @@ function fixture(t: TestContext, overrides: Partial<Config> = {}) {
     else process.env.OPENAI_API_KEY = saved;
   }
   const db = new DatabaseSync(dbPath, { readOnly: true });
-  t.after(() => {
+  t.after(async () => {
     db.close();
-    listeners.get("dispose")?.();
+    for (const cleanup of cleanups) await cleanup();
     temp.remove();
   });
 
-  const event = (context: typeof main, type: string, data?: unknown) =>
-    listeners.get("session/event")?.(context.agent.session, { type, data, time: Date.parse("2026-11-30T02:00:00Z") });
+  const event = (context: typeof main, type: string, data?: unknown) => {
+    for (const listener of listeners.get("session/event") ?? []) {
+      listener(context.agent.session, { type, data, time: Date.parse("2026-11-30T02:00:00Z") });
+    }
+  };
   return {
     tools, event, prepend, dayLogDir,
     step: (context: typeof main, messages: Message[], kind = "enter"): Promise<Decision> =>
-      listeners.get("agent/pre-step")!(context, async () => ({ kind, messages })),
+      listeners.get("agent/pre-step")![0](context, async () => ({ kind, messages })),
     notes: () => db.prepare("SELECT session_id, text FROM staging_notes ORDER BY id").all().map(r => [r.session_id, r.text]),
     day: (): DayLogRecord[] => existsSync(dayLogDir)
       ? readdirSync(dayLogDir).filter(name => name.endsWith(".jsonl")).sort()

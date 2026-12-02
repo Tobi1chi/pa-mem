@@ -43,6 +43,12 @@ export function jaccard(a: Set<string>, b: Set<string>): number {
   return n / (a.size + b.size - n);
 }
 
+export const normalizeQuote = (text: string): string => text.normalize("NFKC").toLowerCase().replace(/[\p{P}\s]/gu, "");
+
+export function evidenceIsNewer(old: MemoryFact, at?: string): boolean {
+  return !!at && Date.parse(at) > Date.parse(old.saidAt ?? old.validAt);
+}
+
 export type DetailClass = "num" | "weekday";
 
 const DETAIL_RES: Array<[DetailClass, RegExp]> = [

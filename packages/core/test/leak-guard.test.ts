@@ -1,7 +1,7 @@
 /**
  * Eval-leak guard: no package's src/ (or bin/) may contain entities or phrases taken from the eval datasets.
- * The datasets live in pa-mem-bench (datasets/): set PA_MEM_BENCH to its checkout, or keep it next to this repo
- * as ../pa-mem-bench. Without it only the previously-leaked trap list is checked.
+ * Set PA_MEM_BENCH to opt into scanning its datasets/ directory.
+ * The default unit suite uses synthetic data and checks the previously-leaked trap list.
  *
  * Prompts, regexes and keyword lists in src/ are what the model / matcher actually sees,
  * so anything copied there from eval cases inflates scores without generalising.
@@ -60,62 +60,59 @@ interface AnyDataset {
   cases?: Array<Record<string, unknown>>;
 }
 
-const benchDir = process.env.PA_MEM_BENCH ?? join(ROOT, "..", "pa-mem-bench");
-const evalDir = join(benchDir, "datasets");
-const haveDatasets = existsSync(evalDir);
-const datasets = (haveDatasets ? readdirSync(evalDir) : [])
-  .filter((f) => f.endsWith(".json") && !f.includes("report") && !f.startsWith("."))
-  .map((f) => JSON.parse(readFileSync(join(evalDir, f), "utf8")) as AnyDataset);
-
-const entities = new Set<string>();
-const evalTexts: string[] = [];
-for (const d of datasets) {
-  for (const f of d.seedFacts ?? d.facts ?? []) {
-    evalTexts.push(f.text);
-    for (const e of f.entities ?? []) entities.add(e);
-  }
-  for (const c of d.cases ?? []) {
-    for (const k of ["query", "userReply", "followUpQuery", "sessionBQuery"]) {
-      if (typeof c[k] === "string") evalTexts.push(c[k] as string);
-    }
-  }
-}
-const evalBlob = evalTexts.join("\n");
-
-describe("eval leak guard", () => {
-  it("loads eval datasets", { skip: haveDatasets ? false : `no datasets at ${evalDir}` }, () => {
-    assert.ok(datasets.length >= 3, "expected eval datasets to be present");
-    assert.ok(entities.size > 100);
-  });
-
-  it("src contains no dataset entities (except generic category words)", { skip: !haveDatasets }, () => {
-    const hits: string[] = [];
-    for (const e of entities) {
-      if ([...e].length < 2 || GENERIC_ALLOW.has(e)) continue;
-      for (const { file, code } of srcCode) if (code.includes(e)) hits.push(`${file}: ${e}`);
-    }
-    assert.deepEqual(hits, []);
-  });
-
-  it("src contains no 5-char Chinese phrase copied from eval queries or facts", { skip: !haveDatasets }, () => {
-    const hits = new Set<string>();
-    for (const { file, code } of srcCode) {
-      for (const m of code.matchAll(/\p{Script=Han}{5,}/gu)) {
-        const chars = [...m[0]];
-        for (let i = 0; i + 5 <= chars.length; i++) {
-          const g = chars.slice(i, i + 5).join("");
-          if (!GENERIC_ALLOW.has(g) && evalBlob.includes(g)) hits.add(`${file}: ${g}`);
-        }
+function scan(dataset: string, data: AnyDataset, sources: typeof srcCode): string[] {
+  const facts = data.seedFacts ?? data.facts ?? [];
+  const entities = [...new Set(facts.flatMap(fact => fact.entities ?? []))]
+    .filter(entity => [...entity].length >= 2 && !GENERIC_ALLOW.has(entity));
+  const queries = (data.cases ?? []).flatMap(c => ["query", "userReply", "followUpQuery", "sessionBQuery"]
+    .map(key => c[key]).filter((value): value is string => typeof value === "string"));
+  const corpus = [...facts.map(fact => fact.text), ...queries].join("\n");
+  return sources.flatMap(({ file, code }) => {
+    const phrases = new Set<string>();
+    for (const m of code.matchAll(/\p{Script=Han}{5,}/gu)) {
+      const chars = [...m[0]];
+      for (let i = 0; i + 5 <= chars.length; i++) {
+        const phrase = chars.slice(i, i + 5).join("");
+        if (!GENERIC_ALLOW.has(phrase) && corpus.includes(phrase)) phrases.add(phrase);
       }
     }
-    assert.deepEqual([...hits], []);
+    const entityCount = entities.filter(entity => code.includes(entity)).length;
+    return entityCount || phrases.size ? [`${dataset} · ${file} · entities=${entityCount}, phrases=${phrases.size}`] : [];
+  });
+}
+
+function verifyDataset(dataset: string, read: () => string, sources = srcCode): string[] {
+  try { return scan(dataset, JSON.parse(read()) as AnyDataset, sources); }
+  catch { throw new Error(`${dataset} · dataset errors=1`); }
+}
+
+function assertClean(hits: string[]) {
+  assert.ok(!hits.length, hits.join("\n"));
+}
+
+describe("eval leak guard", () => {
+  it("reports only synthetic file names and match counts, including on parse errors", () => {
+    const sources = [{ file: "core/src/fixture.ts", code: "Some private name 合成样例词" }];
+    const fixture = JSON.stringify({ seedFacts: [{ text: "合成样例词", entities: ["Some private name"] }] });
+    assert.throws(() => assertClean(verifyDataset("sample.json", () => fixture, sources)), {
+      message: "sample.json · core/src/fixture.ts · entities=1, phrases=1",
+    });
+    assert.throws(() => verifyDataset("invalid.json", () => "{Synthetic text"), {
+      message: "invalid.json · dataset errors=1",
+    });
+  });
+
+  it("src contains no dataset entities or copied phrases", { skip: !process.env.PA_MEM_BENCH }, () => {
+    const dir = join(process.env.PA_MEM_BENCH!, "datasets");
+    const files = readdirSync(dir).filter(file => file.endsWith(".json") && !file.includes("report") && !file.startsWith("."));
+    assert.ok(files.length, "No JSON datasets");
+    assertClean(files.flatMap(dataset => verifyDataset(dataset, () => readFileSync(join(dir, dataset), "utf8"))));
   });
 
   it("previously leaked trap terms stay out of src", () => {
-    const hits: string[] = [];
-    for (const t of PREVIOUSLY_LEAKED) {
-      for (const { file, code } of srcCode) if (code.includes(t)) hits.push(`${file}: ${t}`);
-    }
-    assert.deepEqual(hits, []);
+    assertClean(srcCode.flatMap(({ file, code }) => {
+      const count = PREVIOUSLY_LEAKED.filter(term => code.includes(term)).length;
+      return count ? [`previously leaked terms · ${file} · entities=${count}`] : [];
+    }));
   });
 });

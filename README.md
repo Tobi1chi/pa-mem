@@ -64,7 +64,7 @@ npm run pack:dsh -- ./dist/pa-memory-bundle
 | `BAILIAN_API_KEY` | 使用百炼的向量、重排或对话模型时填写。通过注入密钥的中转时可以填占位值 |
 | `PA_MEMORY_DB` | 记忆库路径 |
 | `PA_DAYLOG_DIR` | 插件的原始日志目录，设置后开始记录。Dreaming 默认读取 `<dir>/daylog`，也可用此变量指定 |
-| `PA_DAYLOG_KEEP_DAYS`、`PA_DAYLOG_MAX_MB` | 保留窗口和大小上限，默认 3 个本地日期、200 MiB。各自设为 `0` 可取消相应限制 |
+| `PA_DAYLOG_KEEP_DAYS`、`PA_DAYLOG_MAX_MB` | 保留窗口和大小上限，默认 365 个本地日期、200 MiB。各自设为 `0` 可取消相应限制 |
 | `PA_DAYLOG_REPLY_TOOLS` | Dreaming 的用户可见回复工具名，逗号分隔，默认 `im_send` |
 | `TZ` | 日志分日和 Dreaming 使用的时区，默认 `Asia/Shanghai` |
 | `PA_MAIN_SESSION` | 可写会话的 DSH session ID，默认 `pa-main`。显式设为空字符串时，所有会话都可以写入和使用反馈工具 |

@@ -2,7 +2,10 @@
 declare module "@deepseek-ai/cordis" {
   export interface Context {
     on(event: string, listener: (...args: any[]) => any, options?: { prepend?: boolean }): () => void;
-    tools: { register(tool: unknown, options?: { when?: (context: { agent?: { session: { id: string } } }) => boolean }): () => void };
+    tools: { register(tool: unknown, options?: { when?: (context: { agent?: { ctx?: Context; session: { id: string } } }) => boolean }): () => void };
+    get(name: "agentPresets"): { composedPreset(ctx: Context): string | undefined } | undefined;
+    provide(name: string, value: unknown): void;
+    effect(setup: () => () => Promise<void>): () => Promise<void>;
   }
 }
 declare module "@deepseek-ai/schemastery" {
@@ -23,6 +26,7 @@ declare module "@deepseek-ai/schemastery" {
   export type { Schema };
 }
 declare module "@deepseek-ai/dsh-tools" {
+  export type ParameterSchemaSpec = Record<string, unknown>;
   export function defineTool(def: Record<string, unknown>): unknown;
 }
 declare module "@deepseek-ai/dsh-llm" {

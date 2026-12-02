@@ -6,9 +6,11 @@
       config:
         dbPath: !!js process.env.PA_MEMORY_DB
         dayLogDir: !!js process.env.PA_DAYLOG_DIR
+        recentDialogueReaders: !!js process.env.PA_RECENT_DIALOGUE_READERS?.split(',').filter(Boolean) ?? []
         dayLog:
-          keepDays: !!js Number(process.env.PA_DAYLOG_KEEP_DAYS ?? 3)
+          keepDays: !!js Number(process.env.PA_DAYLOG_KEEP_DAYS ?? 365)
           maxMB: !!js Number(process.env.PA_DAYLOG_MAX_MB ?? 200)
+        dreamTimeoutMs: !!js Number(process.env.PA_DREAM_TIMEOUT_MS ?? 1800000)
         maxStaticEntities: !!js Number(process.env.PA_MAX_STATIC_ENTITIES ?? 400)
         limit: 5
         autoRecall: !!js process.env.PA_AUTO_RECALL !== '0'

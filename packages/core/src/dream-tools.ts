@@ -1,0 +1,254 @@
+import { randomUUID } from "node:crypto";
+import { evidenceIsNewer, invalidationVerdict, normalizeQuote } from "./dream-guards.ts";
+import { TRUST_RANK } from "./dreaming.ts";
+import type { PaMemory } from "./memory.ts";
+import type { DreamNote, FactEvidence, FactKind, MemoryFact, Trust } from "./types.ts";
+
+export interface DreamSource {
+  ref: string; at: string; text: string; trust: Trust;
+  kind?: string; title?: string; meta?: Record<string, unknown>;
+}
+export interface DreamToolResult { tool: string; text: string; observedAt?: string; sources?: DreamSource[] }
+interface EvidenceInput { ref: string; quote: string }
+interface Proposal {
+  op: "add" | "supersede" | "merge" | "invalidate";
+  text?: string;
+  why?: string;
+  targets?: string[];
+  subject?: string;
+  aspect?: string;
+  kind?: FactKind;
+  entities?: string[];
+  tags?: string[];
+  evidence: EvidenceInput[];
+}
+
+export interface AcceptedDreamProposal extends Omit<Proposal, "targets" | "text" | "evidence"> {
+  id: string;
+  text: string;
+  targets: MemoryFact[];
+  trust: Trust;
+  saidAt?: string;
+  vector?: Float32Array;
+  evidence: FactEvidence[];
+}
+
+export interface DreamLogPort {
+  read(args: { date?: string; from?: string; to?: string; offset?: number; chars?: number }): string;
+  search(args: { query: string; from?: string; to?: string }): string;
+  unfinished(): NonNullable<DreamNote["unfinished"]>;
+}
+
+const required = { type: "string", required: true } as const;
+const string = { type: "string" } as const;
+const strings = { type: "array", items: string } as const;
+
+function tool<P extends Record<string, unknown>, A>(name: string, description: string, parameters: P, execute: (args: A) => string | Promise<string>) {
+  return { name, description, parameters, execute: (args: Record<string, unknown>) => execute(args as A) };
+}
+
+function agendaEntries(result: DreamToolResult, clock: Intl.DateTimeFormat): { title: string; times: string[] }[] {
+  if (result.tool === "source_search" || result.tool === "source_read") {
+    return (result.sources ?? []).flatMap(source => {
+      if (!source.ref.startsWith("calendar:") || !source.title || !["event", "todo"].includes(source.kind ?? "")) return [];
+      const meta = source.meta;
+      const times = (source.kind === "event" ? [meta?.start ?? source.at, meta?.end] : [meta?.due, meta?.doneAt])
+        .flatMap(value => {
+          if (typeof value !== "string" || !Number.isFinite(Date.parse(value))) return [];
+          return [value.length === 10 ? value : clock.format(Date.parse(value))];
+        });
+      return [{ title: source.title, times }];
+    });
+  }
+  if (result.tool !== "calendar" && result.tool !== "todo") return [];
+  return result.text.split("\n").flatMap(line => {
+    const match = /^[et]\d+(?:@\S+)? (.+?) · (.+)$/.exec(line);
+    if (!match) return [];
+    const times = match[2].split(" · ").flatMap(part => {
+      const time = /^(?:至 |截止 |完成于 )?(\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?)/.exec(part)?.[1];
+      return time ? [time] : [];
+    });
+    return [{ title: match[1], times }];
+  });
+}
+
+function chineseNumber(value: number): string {
+  const digits = "零一二三四五六七八九";
+  if (value < 10) return digits[value];
+  return `${value < 20 ? "" : digits[Math.floor(value / 10)]}十${value % 10 ? digits[value % 10] : ""}`;
+}
+
+function repeatsAgenda(text: string, entries: { title: string; times: string[] }[]): boolean {
+  const normalized = normalizeQuote(text);
+  return entries.some(({ title, times }) => {
+    const key = normalizeQuote(title);
+    if (!key || !normalized.includes(key)) return false;
+    if (normalized === key) return true;
+    let rest = normalized.replace(key, "");
+    for (const [index, time] of times.entries()) {
+      const parts = /^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?$/.exec(time);
+      if (!parts) continue;
+      const [, year, month, day, hour, minute] = parts;
+      const numeric = (value: string) => `0?${Number(value)}`;
+      const months = `(?:${numeric(month)}|${chineseNumber(Number(month))})`;
+      const days = `(?:${numeric(day)}|${chineseNumber(Number(day))})`;
+      rest = rest.replace(new RegExp(`(?:${year}(?:年)?)?${months}(?:月)?${days}(?:日|号)?`), "");
+      if (hour) {
+        const h = Number(hour);
+        const twelve = h % 12 || 12;
+        const clockHour = `(?:${numeric(hour)}|${chineseNumber(h)})`;
+        const ampm = h >= 12 ? "下午|晚上|中午" : "上午|早上|凌晨";
+        const localHour = `(?:${twelve}|${chineseNumber(twelve)})`;
+        const relativeEnd = index > 0 ? `|[到至]${localHour}(?=[点时])` : "";
+        const minutePart = `(?:${numeric(minute)}|${chineseNumber(Number(minute))}${minute === "30" ? "|半" : ""})`;
+        rest = rest.replace(new RegExp(`(?:(?:${ampm})${localHour}|${clockHour}${relativeEnd})(?:[点时])?(?:${minutePart}分?)?`), "");
+      }
+    }
+    return !rest.replace(/用户|计划|安排|待办|日程|今天|昨天|明天|上午|下午|晚上|早上|中午|全天|截止|到期|已完成|未完成|完成|要|有|于|在|的|是|了|去|到|至|从|参加|进行|举行|召开/g, "");
+  });
+}
+
+const defaults = { adds: 8, changes: 4 };
+
+export function createDreamTools(memory: PaMemory, log: DreamLogPort, options: {
+  date: string; now: Date; timeZone?: string; limits?: typeof defaults;
+}) {
+  const limits = options.limits ?? defaults;
+  const clock = new Intl.DateTimeFormat("sv-SE", { timeZone: options.timeZone ?? "Asia/Shanghai", dateStyle: "short", timeStyle: "short" });
+  const results: DreamToolResult[] = [];
+  const proposals: AcceptedDreamProposal[] = [];
+  const targets = new Set<string>();
+  let questions: DreamNote["questions"] | undefined;
+  let followups: DreamNote["followups"];
+  let finished = false;
+  let adds = 0, changes = 0;
+
+  // Evidence belongs to an actual result, with a finer-grained ref and source clock when available.
+  function findEvidence(input: EvidenceInput) {
+    const quote = normalizeQuote(input.quote);
+    if (!quote || !input.ref.trim()) return;
+    for (const result of results) {
+      if (result.sources) {
+        const source = result.sources.find(s => s.ref === input.ref && normalizeQuote(s.text).includes(quote));
+        if (source) return { ...source, quote: input.quote, dated: true };
+      } else if ((input.ref === `tool:${result.tool}` || result.text.includes(input.ref)) &&
+        normalizeQuote(result.text).includes(quote)) {
+        return { ...input, at: result.observedAt ?? options.now.toISOString(), trust: "external" as const, dated: false };
+      }
+    }
+  }
+
+  async function propose(input: Proposal): Promise<string> {
+    const reject = (reason: string) => `未接受：${reason}`;
+    if (finished) return reject("本轮已结束。");
+    const text = (input.op === "invalidate" ? input.why : input.text)?.trim();
+    if (!text || [...text].length > 180) return reject("请写一句不超过 180 字的事实或作废原因。");
+    const ids = [...new Set(input.targets ?? [])];
+    if (input.op === "add" ? ids.length !== 0 : input.op === "merge" ? !ids.length : ids.length !== 1) {
+      return reject("操作和目标编号不匹配。");
+    }
+    if (input.op === "add" ? adds >= limits.adds : changes + ids.length > limits.changes) return reject("今晚该类操作已到上限。");
+    const evidence = (input.evidence ?? []).map(findEvidence);
+    if (!evidence.length || evidence.some(e => !e)) return reject("每个 ref 和原话必须出现在本次已返回的工具结果里。");
+    const matched = evidence.filter(e => e !== undefined);
+    const factSources = matched.filter(e => e.trust !== "system");
+    if (!factSources.length) return reject("PA 回复只能作为上下文，请补用户原话或外部资料。");
+    const old = ids.map(id => memory.getFact(id));
+    if (old.some((f, index) => !f || f.invalidAt || targets.has(ids[index]))) return reject("目标不存在、已作废或已经提交过改动。");
+    const prior = old.filter(f => f !== null);
+    const strongest = factSources.reduce((a, b) => TRUST_RANK[b.trust] > TRUST_RANK[a.trust] ? b : a);
+    const saidAt = factSources.filter(e => e.dated && e.trust === strongest.trust).map(e => e.at)
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+    for (const f of prior) {
+      if (TRUST_RANK[strongest.trust] < TRUST_RANK[f.provenance.trust]) return reject("来源的可信级别不足以改动旧记忆。");
+      if (!evidenceIsNewer(f, saidAt)) return reject("需要比旧记忆更新的原话和来源时间。");
+      if (input.op === "supersede" || input.op === "merge") {
+        const reason = invalidationVerdict(f, input.op === "merge" ? "MERGE" : "SUPERSEDE", text,
+          factSources.filter(e => e.dated && evidenceIsNewer(f, e.at)).map(e => e.quote).join("\n"));
+        if (reason) return reject(`新记忆不能取代旧记忆（${reason}）。`);
+      }
+    }
+    if (input.op !== "invalidate" && repeatsAgenda(text, results.flatMap(result => agendaEntries(result, clock)))) {
+      return reject("日程或待办已有这一时间和标题。");
+    }
+    if (input.op !== "invalidate" && memory.matchesNegative(text)) return reject("与别记记录匹配。");
+    const vector = input.op === "invalidate" ? undefined : await memory.negativeEmbedding(text);
+    if (finished) return reject("本轮已结束。");
+    if (input.op !== "invalidate" && memory.matchesNegative(text, vector)) return reject("与别记记录匹配。");
+    // Another tool call from the same model step may have been admitted while embedding.
+    if (ids.some(id => targets.has(id))) return reject("目标已经提交过改动。");
+    if (input.op === "add" ? adds >= limits.adds : changes + ids.length > limits.changes) return reject("今晚该类操作已到上限。");
+    const id = input.op === "invalidate" ? ids[0] : `fact_${randomUUID().slice(0, 12)}`;
+    const ordered = [strongest, ...matched.filter(e => e !== strongest)];
+    proposals.push({ ...input, text, id, targets: prior, trust: strongest.trust, saidAt, vector,
+      evidence: ordered.map(({ ref, quote, at }) => ({ ref, quote, at })) });
+    ids.forEach(target => targets.add(target));
+    if (input.op === "add") adds++;
+    else changes += ids.length;
+    return `已接受 [${id}]，正常结束后保存。`;
+  }
+
+  const dateRange = { from: { ...string, description: "起点（包含），带时区的 ISO 时间" },
+    to: { ...string, description: "终点（不含），带时区的 ISO 时间" } };
+  const tools = [
+    tool("daylog_read", "读原始日志。无参数从最早未读处续读，返回 ref、时间、说话人和原话。也可按日期或时间段回读。", {
+      date: { ...string, description: "YYYY-MM-DD" }, ...dateRange, offset: { type: "integer" }, chars: { type: "integer" },
+    }, (args: Parameters<DreamLogPort["read"]>[0]) => finished ? "本轮已结束。" : log.read(args)),
+    tool("history_search", "按关键词搜索较早的原始日志，不改变进度。", { query: required, ...dateRange }, log.search),
+    tool("memory_search", "查已有的长期记忆。", { query: required }, async ({ query }: { query: string }) =>
+      JSON.stringify((await memory.recall(query, { mode: "lexical", limit: 8 })).map(h => h.fact))),
+    tool("memory_history", "按 subject 和 aspect 查记忆的各个版本。", { subject: required, aspect: required },
+      ({ subject, aspect }: { subject: string; aspect: string }) => JSON.stringify(memory.memoryHistory(subject, aspect))),
+    tool("negatives", "查看用户说过别记的内容。", { query: string }, ({ query }: { query?: string }) =>
+      JSON.stringify(memory.listNegatives().filter(n => !query || normalizeQuote(n.text).includes(normalizeQuote(query))).slice(0, 30))),
+    tool("memory_propose", "一次提交一条。evidence 填工具返回的 ref 和原话；无专用 ref 的外部结果可用 tool:工具名。作废时填 why。拒绝后可按原因重提。", {
+      op: { ...required, enum: ["add", "supersede", "merge", "invalidate"] },
+      text: string, why: string, targets: strings, subject: string, aspect: string, entities: strings, tags: strings,
+      kind: { ...string, enum: ["profile", "preference", "constraint", "schedule", "episode", "fact"] },
+      evidence: { type: "array", required: true, items: { type: "object", additionalProperties: false, properties: { ref: required, quote: required } } },
+    }, propose),
+    tool("dream_note", "写昨晚的整理记录。questions 写值得明早确认的问题，about 填记忆编号。followups 写用户可能要跟进的承诺、截止或约定，refs 填原始来源编号。", {
+      questions: { type: "array", items: { type: "object", additionalProperties: false, properties: { text: required, about: strings } } },
+      followups: { type: "array", items: { type: "object", additionalProperties: false, properties: {
+        text: required, due: { ...string, description: "已知的截止或约定时间，日期或带时区的 ISO 时间" },
+        refs: { ...strings, required: true },
+      } } },
+    }, (args: Pick<Partial<DreamNote>, "questions" | "followups">) => {
+      if (finished) return "本轮已结束。";
+      questions = (args.questions ?? []).filter(q => q.text.trim()).slice(0, 3)
+        .map(q => ({ text: [...q.text.trim()].slice(0, 120).join(""),
+          about: (q.about ?? []).slice(0, 5).filter(id => proposals.some(p => p.id === id) || memory.getFact(id)) }));
+      followups = (args.followups ?? []).flatMap(f => {
+        const text = f.text.trim();
+        const refs = [...new Set(f.refs.map(ref => ref.trim()).filter(Boolean))];
+        const due = f.due?.trim();
+        return text && refs.length ? [{ text, refs, ...(due ? { due } : {}) }] : [];
+      });
+      return "整理记录写好了。";
+    }),
+    tool("dream_finish", "结束整理。先写 dream_note；尚未读完的原始日志下次接着看。", {}, () => {
+      if (!questions) return "请先调用 dream_note。";
+      finished = true;
+      return "整理结束。";
+    }),
+  ];
+
+  return {
+    tools,
+    get finished() { return finished; },
+    recordToolResult(result: DreamToolResult) { if (!finished) results.push(result); },
+    complete() {
+      if (!finished) return;
+      const note: DreamNote = { date: options.date, added: [], changed: [], invalidated: [], questions: questions! };
+      if (followups?.length) note.followups = followups;
+      for (const p of proposals) {
+        if (p.op === "add") note.added.push({ factId: p.id, text: p.text });
+        else if (p.op === "invalidate") note.invalidated.push({ factId: p.id, text: p.targets[0].text, why: p.text });
+        else note.changed.push({ factId: p.id, before: p.targets.map(f => f.text).join("；"), after: p.text });
+      }
+      const unfinished = log.unfinished();
+      if (unfinished.length) note.unfinished = unfinished;
+      return { note, proposals };
+    },
+  };
+}

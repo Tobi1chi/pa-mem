@@ -33,9 +33,10 @@ async function fetchJsonWithRetry(url: string, init: RequestInit, label: string,
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
+      const deadline = AbortSignal.timeout(timeoutMs);
       const res = await fetch(url, {
         ...init,
-        signal: init.signal ?? AbortSignal.timeout(timeoutMs),
+        signal: init.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
       });
       if (res.ok) return res.json();
       const body = await res.text().catch(() => "");
@@ -225,6 +226,11 @@ export function createBailianChatLlm(opts: BailianChatOptions): LlmPort {
         body.enable_thinking = req.reason || (opts.enableThinking ?? false);
       }
       if (req.json) body.response_format = { type: "json_object" };
+      if (req.maxTokens !== undefined) {
+        const field = opts.dialect === "openai" && new URL(endpoint).hostname === "api.openai.com"
+          ? "max_completion_tokens" : "max_tokens";
+        body[field] = req.maxTokens;
+      }
       const json = (await fetchJsonWithRetry(
         endpoint,
         {
@@ -234,9 +240,10 @@ export function createBailianChatLlm(opts: BailianChatOptions): LlmPort {
             Authorization: `Bearer ${opts.apiKey}`,
           },
           body: JSON.stringify(body),
+          signal: req.signal,
         },
         opts.dialect === "openai" ? "OpenAI chat" : "Bailian chat",
-        { timeoutMs, maxRetries, baseDelayMs: 800 },
+        { timeoutMs, maxRetries: req.signal ? 0 : maxRetries, baseDelayMs: 800 },
       )) as {
         choices?: Array<{ message?: { content?: string } }>;
       };
