@@ -8,7 +8,8 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { composeAmendText, parseCorrection } from "./correction.ts";
-import { dedupeBatch, invalidationVerdict, isRestatement, localDate, pastDueToEpisode, sourceMessage, userOnlyAsked } from "./dream-guards.ts";
+import { contentGrams, dedupeBatch, invalidationVerdict, isRestatement, jaccard, localDate, normalizeQuote, pastDueToEpisode, sourceMessage, userOnlyAsked } from "./dream-guards.ts";
+import type { AcceptedDreamProposal } from "./dream-tools.ts";
 import {
   buildDraftDreamingPrompt,
   hasReplyToAssistant,
@@ -33,6 +34,8 @@ import type {
   AddStagingNoteInput,
   DeepSearchOptions,
   EmbedderPort,
+  DreamNote,
+  FactEvidence,
   FactKind,
   LlmPort,
   MemoryCorrection,
@@ -277,6 +280,103 @@ export class PaMemory {
       .get(id) as FactRow | undefined;
     if (!row) return null;
     return this.hydrateMany([row])[0] ?? null;
+  }
+
+  memoryHistory(subject: string, aspect: string): MemoryFact[] {
+    const key = factKey(subject, aspect);
+    if (!key) return [];
+    const rows = this.db.prepare(`WITH RECURSIVE versions(id) AS (
+      SELECT id FROM facts WHERE fact_key=?
+      UNION
+      SELECT f.id FROM facts f JOIN versions v ON f.invalidated_by=v.id
+    )
+    SELECT * FROM facts WHERE id IN (SELECT id FROM versions) ORDER BY coalesce(said_at, valid_at) DESC, rid DESC LIMIT 30`)
+      .all(key) as unknown as FactRow[];
+    return this.hydrateMany(rows);
+  }
+
+  factEvidence(id: string): FactEvidence[] {
+    return this.db.prepare("SELECT ref, quote, at FROM fact_evidence WHERE fact_id=? ORDER BY at, ref")
+      .all(id) as unknown as FactEvidence[];
+  }
+
+  listNegatives(): { id: string; text: string; source: string; createdAt: string }[] {
+    return this.db.prepare("SELECT id,text,source,created_at AS createdAt FROM negatives ORDER BY created_at DESC")
+      .all() as ReturnType<PaMemory["listNegatives"]>;
+  }
+
+  async negativeEmbedding(text: string): Promise<Float32Array | undefined> {
+    if (!this.embedder || !this.db.prepare("SELECT 1 FROM negatives WHERE embedding IS NOT NULL LIMIT 1").get()) return;
+    return (await this.embedder.embed([text]))[0];
+  }
+
+  matchesNegative(text: string, vector?: Float32Array): boolean {
+    const normalized = normalizeQuote(text);
+    const grams = contentGrams(text);
+    const negatives = this.db.prepare("SELECT text,embedding FROM negatives").all() as { text: string; embedding: Uint8Array | null }[];
+    return negatives.some(n => {
+      const negative = normalizeQuote(n.text);
+      if (negative && (normalized.includes(negative) || jaccard(grams, contentGrams(n.text)) >= 0.8)) return true;
+      if (!vector || !n.embedding) return false;
+      const stored = decodeFloat32(n.embedding);
+      return stored.length === vector.length && cosineSimilarity(vector, stored) >= 0.94;
+    });
+  }
+
+  getDreamNote(date: string): DreamNote | undefined {
+    const row = this.db.prepare("SELECT json FROM dream_notes WHERE date=?").get(date) as { json: string } | undefined;
+    return row && JSON.parse(row.json);
+  }
+
+  saveDreamNote(note: DreamNote): void {
+    this.db.prepare("INSERT INTO dream_notes(date,json) VALUES(?,?)").run(note.date, JSON.stringify(note));
+  }
+
+  getDreamCheckpoint(): string | undefined {
+    const row = this.db.prepare("SELECT value FROM meta_snapshots WHERE key='tool_dream_checkpoint'").get() as { value: string } | undefined;
+    return row?.value;
+  }
+
+  clearDreamStaging(before: string, timeZone: string): void {
+    const remove = this.db.prepare("DELETE FROM staging_notes WHERE id=?");
+    const rows = this.db.prepare("SELECT id, ts FROM staging_notes").all() as { id: number; ts: string }[];
+    for (const row of rows) if (Number.isFinite(Date.parse(row.ts)) && localDate(new Date(row.ts), timeZone) < before) remove.run(row.id);
+  }
+
+  commitToolDream(note: DreamNote, proposals: readonly AcceptedDreamProposal[], now: Date, before: string,
+    checkpoint: string, timeZone: string): void {
+    const at = now.toISOString();
+    tx(this.db, () => {
+      const insertEvidence = this.db.prepare("INSERT OR IGNORE INTO fact_evidence(fact_id,ref,quote,at) VALUES(?,?,?,?)");
+      for (const p of proposals) {
+        for (const prior of p.targets) {
+          if (this.getFact(prior.id)?.invalidAt !== null) throw new Error("整理期间目标记忆已改变。");
+        }
+        if (p.op !== "invalidate" && this.matchesNegative(p.text, p.vector)) throw new Error("整理期间别记记录已改变。");
+        if (p.op === "invalidate") {
+          this.db.prepare("UPDATE facts SET invalid_at=?, invalid_reason=? WHERE id=?").run(at, p.text, p.id);
+          this.embCache.delete(p.id);
+        } else {
+          const prior = p.targets[0];
+          const { entities, tags } = normalizeEntityTagSplit(p.entities ?? prior?.entities ?? [], p.tags ?? prior?.tags ?? []);
+          this.insertFactRowTx({
+            id: p.id, text: p.text, validAt: at, createdAt: at, invalidAt: null,
+            provenance: { source: "dreaming", trust: p.trust, ref: p.evidence[0]?.ref },
+            inferred: 0, supersedes: p.targets.map(f => f.id), runId: null,
+            kind: p.kind ?? prior?.kind ?? "fact", expiresAt: null, archivedAt: null,
+            entities, tags, subject: p.subject ?? prior?.subject, aspect: p.aspect ?? prior?.aspect,
+            saidAt: p.saidAt, sourceIds: p.evidence.map(e => e.ref),
+          });
+        }
+        for (const e of p.evidence) insertEvidence.run(p.id, e.ref, e.quote, e.at);
+      }
+      this.saveDreamNote(note);
+      this.db.prepare("INSERT OR REPLACE INTO meta_snapshots(key,value,updated_at) VALUES('tool_dream_checkpoint',?,?)").run(checkpoint, at);
+      // Retain notes for current-day and unread log records.
+      this.clearDreamStaging(before, timeZone);
+    });
+    this.archiveExpiredFacts(now, 14);
+    this.rebuildDailyEntitySnapshot(now);
   }
 
   /**
@@ -1032,6 +1132,9 @@ export class PaMemory {
 
     const source = input.source ?? "pa:feedback";
     const now = new Date().toISOString();
+    if (input.doNotRecord && (input.action !== "invalidate" || effTrust !== "user")) {
+      return { ok: false, action: input.action, reason: "Only explicit user invalidation can record a negative" };
+    }
 
     if (input.action === "add") {
       const text = input.text?.trim();
@@ -1066,6 +1169,12 @@ export class PaMemory {
       });
       target = hits[0]?.fact ?? null;
     }
+    if (!target && input.doNotRecord && !normalizedFactId && !input.targetQuery && input.text?.trim()) {
+      const text = input.text.trim();
+      const negativeId = this.insertNegative(text, source, now);
+      await this.embedNegative(negativeId, text);
+      return { ok: true, action: "invalidate", negativeId };
+    }
     if (!target) {
       return { ok: false, action: input.action, reason: "Target fact not found" };
     }
@@ -1074,13 +1183,15 @@ export class PaMemory {
     }
 
     if (input.action === "invalidate") {
-      tx(this.db, () => {
+      const negativeId = tx(this.db, () => {
         this.db
           .prepare("UPDATE facts SET invalid_at = ?, invalid_reason = ? WHERE id = ? AND invalid_at IS NULL")
           .run(now, "user_feedback", target!.id);
         this.embCache.delete(target!.id);
+        return input.doNotRecord ? this.insertNegative(target!.text, source, now) : undefined;
       });
-      return { ok: true, action: "invalidate", closedFactId: target.id };
+      if (negativeId) await this.embedNegative(negativeId, target.text);
+      return { ok: true, action: "invalidate", closedFactId: target.id, negativeId };
     }
 
     const newPart = input.text?.trim();
@@ -1449,8 +1560,9 @@ export class PaMemory {
     entries: SessionEntry[],
     llm: LlmPort,
     now = new Date(),
-    opts: { clearStaging?: boolean; archiveAfterDays?: number; timeZone?: string; earlierContext?: SessionEntry[] } = {},
+    opts: { clearStaging?: boolean; archiveAfterDays?: number; timeZone?: string; earlierContext?: SessionEntry[]; signal?: AbortSignal } = {},
   ): Promise<DreamingRunSummary> {
+    opts.signal?.throwIfAborted();
     const runId = `dream_${randomUUID().slice(0, 10)}`;
     const nowIso = now.toISOString();
     const filtered = filterSessionForDreaming(entries);
@@ -1629,10 +1741,16 @@ export class PaMemory {
       // Oldest statement first (insertion order of the new facts).
       planned.sort((a, b) => (a.meta?.saidAt ?? "\uffff").localeCompare(b.meta?.saidAt ?? "\uffff"));
 
+      const negativeVectors = await Promise.all(planned.map(item => this.negativeEmbedding(item.text).catch(err => {
+        this.onDegrade?.("dreaming_negative_embedder", err);
+        return undefined;
+      })));
+      opts.signal?.throwIfAborted();
       // Single atomic transaction for facts + supersedes + digest + run status
       let digest: MorningMemoryDigest | null = null;
       tx(this.db, () => {
-        for (const item of planned) {
+        for (const [index, item] of planned.entries()) {
+          if (this.matchesNegative(item.text, negativeVectors[index])) continue;
           const effTrust: Trust =
             TRUST_RANK[item.trust] > TRUST_RANK[maxSessionTrust] ? maxSessionTrust : item.trust;
           const allowedSupersedes: string[] = [];
@@ -1816,6 +1934,22 @@ export class PaMemory {
   }
 
   // ───────────────────────── internals ─────────────────────────
+
+  private insertNegative(text: string, source: string, at: string): string {
+    const id = `negative_${randomUUID()}`;
+    this.db.prepare("INSERT INTO negatives(id,text,source,created_at) VALUES(?,?,?,?)").run(id, text, source, at);
+    return id;
+  }
+
+  private async embedNegative(id: string, text: string): Promise<void> {
+    if (!this.embedder) return;
+    try {
+      const [vector] = await this.embedder.embed([text]);
+      if (vector) this.db.prepare("UPDATE negatives SET embedding=? WHERE id=?").run(encodeFloat32(vector), id);
+    } catch (err) {
+      this.onDegrade?.("negative_embedder", err);
+    }
+  }
 
   private insertFactRowTx(row: {
     id: string;

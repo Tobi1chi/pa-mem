@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionEntry } from "@pa-mem/core";
 import { DEFAULT_REPLY_TOOLS, toDreamingEntries, type DayLogRecord } from "../src/daylog-entries.ts";
-import { createDayLogWriter, DEFAULT_DAY_LOG, DEFAULT_TIME_ZONE, pruneDayLog, runDayLogDreaming } from "../src/daylog.ts";
+import { createDayLogWriter, DEFAULT_TIME_ZONE, pruneDayLog, runDayLogDreaming, searchRecentDialogue } from "../src/daylog.ts";
 
 const ts = "2026-11-30T07:00:00.000Z";
 const base = (turn: number) => ({ sessionId: "pa-main", ts, turn });
@@ -63,6 +63,22 @@ const run = (dir: string, dream: (entries: SessionEntry[], earlier: SessionEntry
 const texts = (entries: SessionEntry[]) => entries.map(e => e.text);
 const jsonl = (dir: string) => readdirSync(dir).filter(file => file.endsWith(".jsonl")).sort();
 const snapshot = (dir: string) => readFileSync(join(dir, ".dreamed.json"), "utf8");
+
+test("recent dialogue searches the week of user messages and visible PA answers", () => {
+  using tmp = mkdtempDisposableSync(join(tmpdir(), "pa-mem-recent-dialogue-"));
+  const write = createDayLogWriter(tmp.path, DEFAULT_TIME_ZONE, retainAll);
+  write({ ...user(1, "old", "旧的量规记录"), ts: "2026-11-20T00:00:00Z" });
+  write(user(2, "user", "我已经核对过量规了。"));
+  write(user(2, "external", "外部来源说量规丢了。", "pa-agentmsg"));
+  write(call(2, "sent", "im_send", '{"text":"量规清单已经发过了。"}'));
+  write(result(2, "sent"));
+  write(assistant(2, "internal", "这段量规草稿没有发给用户。"));
+  write(end(2));
+  assert.deepEqual(searchRecentDialogue(tmp.path, ["量规"], DEFAULT_TIME_ZONE, Date.parse(ts)), [
+    { at: ts, speaker: "PA", text: "量规清单已经发过了。" },
+    { at: ts, speaker: "用户", text: "我已经核对过量规了。" },
+  ]);
+});
 
 test("only complete lines advance the byte cursor, and failure leaves it unchanged", async () => {
   using tmp = mkdtempDisposableSync(join(tmpdir(), "pa-mem-day-log-"));
@@ -141,7 +157,7 @@ test("a restarted writer appends after the last complete record", async () => {
 test("crossing local midnight applies age retention and creates private paths", async () => {
   using tmp = mkdtempDisposableSync(join(tmpdir(), "pa-mem-day-log-"));
   const dir = join(tmp.path, "daylog");
-  const write = createDayLogWriter(dir, DEFAULT_TIME_ZONE, DEFAULT_DAY_LOG);
+  const write = createDayLogWriter(dir, DEFAULT_TIME_ZONE, { keepDays: 3, maxMB: 200 });
   const put = (day: number, text: string) =>
     write({ ...user(day, String(day), text), ts: `2026-11-${day}T01:00:00Z` });
   put(25, "已经处理的旧消息");

@@ -45,6 +45,8 @@ export interface DeepSearchOptions {
 
 export interface MemoryFeedbackInput {
   action: "invalidate" | "amend" | "add";
+  /** Store a negative as well as closing the selected fact, if one exists. */
+  doNotRecord?: boolean;
   factId?: string;
   targetQuery?: string;
   text?: string;
@@ -61,6 +63,7 @@ export interface MemoryFeedbackResult {
   action: "invalidate" | "amend" | "add";
   closedFactId?: string;
   createdFact?: MemoryFact;
+  negativeId?: string;
   reason?: string;
 }
 
@@ -82,35 +85,26 @@ export interface NewFactInput {
   lastRecalledAt?: string | null;
 }
 
-export interface DeepSearchOptions {
-  query: string;
-  subQueries?: string[];
-  limit?: number;
-  includeHistory?: boolean;
-  includeStaging?: boolean;
-  sessionId?: string;
-  recordRescue?: boolean;
+export interface DreamFollowup {
+  text: string;
+  due?: string;
+  refs: string[];
 }
 
-export interface MemoryFeedbackInput {
-  action: "invalidate" | "amend" | "add";
-  factId?: string;
-  targetQuery?: string;
-  text?: string;
-  replaceFrom?: string;
-  entities?: string[];
-  tags?: string[];
-  kind?: FactKind;
-  trust?: Trust;
-  source?: string;
+export interface DreamNote {
+  date: string;
+  added: { factId: string; text: string }[];
+  changed: { factId: string; before: string; after: string }[];
+  invalidated: { factId: string; text: string; why: string }[];
+  questions: { text: string; about: string[] }[];
+  followups?: DreamFollowup[];
+  unfinished?: { date: string; from: number; chars?: number }[];
 }
 
-export interface MemoryFeedbackResult {
-  ok: boolean;
-  action: "invalidate" | "amend" | "add";
-  closedFactId?: string;
-  createdFact?: MemoryFact;
-  reason?: string;
+export interface FactEvidence {
+  ref: string;
+  quote: string;
+  at: string;
 }
 
 export interface StagingNote {
@@ -225,7 +219,7 @@ export interface RerankerPort {
 
 export interface LlmPort {
   /** reason: let the model think briefly first (for judgement calls where latency does not matter). */
-  complete(req: { system: string; user: string; json?: boolean; reason?: boolean }): Promise<string>;
+  complete(req: { system: string; user: string; json?: boolean; reason?: boolean; signal?: AbortSignal; maxTokens?: number }): Promise<string>;
 }
 
 export function isTrust(x: unknown): x is Trust {

@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS facts (
@@ -96,6 +96,27 @@ CREATE TABLE IF NOT EXISTS digests (
   created_at    TEXT NOT NULL,
   delivered_at  TEXT,
   run_id        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS fact_evidence (
+  fact_id TEXT NOT NULL REFERENCES facts(id),
+  ref     TEXT NOT NULL,
+  quote   TEXT NOT NULL,
+  at      TEXT NOT NULL,
+  PRIMARY KEY (fact_id, ref, quote, at)
+);
+
+CREATE TABLE IF NOT EXISTS negatives (
+  id         TEXT PRIMARY KEY,
+  text       TEXT NOT NULL,
+  embedding  BLOB,
+  source     TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS dream_notes (
+  date TEXT PRIMARY KEY,
+  json TEXT NOT NULL
 );
 `;
 

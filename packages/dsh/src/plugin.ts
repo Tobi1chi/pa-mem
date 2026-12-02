@@ -10,18 +10,25 @@
  * API keys come from the environment (BAILIAN_API_KEY, PA_CHAT_API_KEY or OPENAI_API_KEY), never from config files.
  */
 import type { Context } from "@deepseek-ai/cordis";
-import type { SessionEvent } from "@deepseek-ai/dsh-session";
+import type { PreStepDecision } from "@deepseek-ai/dsh-agent";
+import type { SessionEvent, UserMessage } from "@deepseek-ai/dsh-session";
 import Schema from "@deepseek-ai/schemastery";
-import { defineTool } from "@deepseek-ai/dsh-tools";
+import { defineTool, type ParameterSchemaSpec } from "@deepseek-ai/dsh-tools";
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { createMemoryTools, formatRecallBlock, MEMORY_RECALL_SOURCE, PA_MEMORY_GUIDE, PA_MEMORY_GUIDE_TOOL_ONLY, PaMemory, type RecallHit } from "@pa-mem/core";
 import { createMemoryStack } from "@pa-mem/providers";
-import { createDayLogWriter, DEFAULT_DAY_LOG, DEFAULT_TIME_ZONE, type DayLogRetention } from "./daylog.ts";
-import { logText, type DayLogRecord, type LogBlock } from "./daylog-entries.ts";
+import { createDayLogWriter, DEFAULT_DAY_LOG, DEFAULT_TIME_ZONE, searchRecentDialogue, type DayLogRetention } from "./daylog.ts";
+import { DEFAULT_REPLY_TOOLS, logText, type DayLogRecord, type LogBlock } from "./daylog-entries.ts";
+import { createNightlyDream, type PaMemoryDream } from "./dream.ts";
 import { PA_PERSONA_SECTION } from "./prestep.ts";
 
 export const name = "pa-memory";
 export const inject = ["tools", "systemPrompt"];
+export type { DreamAgentRun, PaMemoryDream } from "./dream.ts";
+
+declare module "@deepseek-ai/cordis" {
+  interface Context { paMemoryDream: PaMemoryDream }
+}
 
 export interface Config {
   dbPath: string;
@@ -35,7 +42,9 @@ export interface Config {
   mainSessionId: string;
   recallKinds: string[];
   dayLogDir?: string;
+  recentDialogueReaders?: string[];
   dayLog: DayLogRetention;
+  dreamTimeoutMs?: number;
   bailianBaseUrl?: string;
   embedUrl?: string;
   embedModel?: string;
@@ -59,10 +68,12 @@ export const Config: Schema<Config> = Schema.object({
   mainSessionId: Schema.string().default("pa-main"),
   recallKinds: Schema.array(Schema.string()).default(["user", "pa-agentmsg"]),
   dayLogDir: Schema.string(),
+  recentDialogueReaders: Schema.array(Schema.string()),
   dayLog: Schema.object({
     keepDays: Schema.number().default(DEFAULT_DAY_LOG.keepDays),
     maxMB: Schema.number().default(DEFAULT_DAY_LOG.maxMB),
   }).default(DEFAULT_DAY_LOG),
+  dreamTimeoutMs: Schema.number().default(1_800_000),
   bailianBaseUrl: Schema.string(),
   embedUrl: Schema.string(),
   embedModel: Schema.string(),
@@ -75,14 +86,15 @@ export const Config: Schema<Config> = Schema.object({
 });
 
 interface Block { type: string; text?: string }
-interface Msg { id: string; source?: { kind?: string; token?: boolean }; content: Block[] }
+interface Msg { id: string; source?: { kind?: string; token?: boolean }; content: readonly Block[] }
 interface AgentContext { agent?: { session: { id: string } } }
 
 const messageText = (message: Msg, separator = "\n") =>
   message.content.filter(b => b.type === "text" && b.text).map(b => b.text).join(separator);
 const recallSource = "plugin:pa-memory";
 
-type SessionBlock = SessionEvent<"user/message">["data"]["content"][number];
+type SessionBlock = SessionEvent<"user/message">["data"]["content"][number]
+  | { type: "tool-result"; content: SessionBlock[] };
 
 function logBlocks(content: readonly SessionBlock[]): LogBlock[] {
   return content.map(block => {
@@ -114,7 +126,7 @@ function logRecord(sessionId: string, event: SessionEvent, userTurn: number): Da
     case "tool/result": {
       const { turn, step, message } = event.data;
       return { type: event.type, sessionId, turn, ts, step, id: message.id,
-        callId: message.toolCallId, isError: message.isError, content: logBlocks(message.content) };
+        callId: message.toolCallId, isError: !!message.isError, content: logBlocks(message.content) };
     }
     case "turn/end":
       return { type: event.type, sessionId, turn: event.data.turn, ts };
@@ -136,7 +148,32 @@ export function apply(ctx: Context, config: Config): void {
     openaiApiKey: process.env.PA_CHAT_API_KEY || process.env.OPENAI_API_KEY,
   });
   const mem = new PaMemory({ dbPath: config.dbPath, embedder, reranker, planner, maxStaticEntities: config.maxStaticEntities });
-  ctx.on("dispose", () => mem.close());
+  const night = config.dayLogDir ? createNightlyDream({
+    memory: mem, dayLogDir: config.dayLogDir, retention: config.dayLog ?? DEFAULT_DAY_LOG,
+    timeZone: process.env.TZ || DEFAULT_TIME_ZONE, llm: chat, timeoutMs: config.dreamTimeoutMs ?? 1_800_000,
+    replyTools: process.env.PA_DAYLOG_REPLY_TOOLS?.split(",").map(s => s.trim()).filter(Boolean) ?? DEFAULT_REPLY_TOOLS,
+    logError: () => console.warn("[pa-memory] 梦境助理没跑完，改用两步整理。"),
+  }) : undefined;
+  ctx.effect(() => async () => { await night?.close(); mem.close(); });
+  if (night) {
+    ctx.provide("paMemoryDream", { run: night.run });
+    const dreamChild = (agent: { ctx?: Context; session: { id: string } } | undefined) =>
+      agent?.ctx && ctx.get("agentPresets")?.composedPreset(agent.ctx) === "dream" ? night.session(agent.session.id) : undefined;
+    for (const descriptor of night.tools) {
+      ctx.tools.register(defineTool({
+        name: descriptor.name,
+        description: descriptor.description,
+        parameters: descriptor.parameters as ParameterSchemaSpec,
+        output: { schema: { type: "string" }, render: (_: unknown, text: string) => [{ type: "text", text }] },
+        async execute(args: Record<string, unknown>, exec: { agent?: Parameters<typeof dreamChild>[0]; signal: AbortSignal }) {
+          exec.signal.throwIfAborted();
+          const tool = dreamChild(exec.agent)?.tools.find(t => t.name === descriptor.name);
+          return tool ? tool.execute(args) : "这个会话没有夜间整理权限。";
+        },
+      }), { when: ({ agent }) => !!dreamChild(agent) });
+    }
+    ctx.on("session/event", (session: { id: string }, event: SessionEvent) => night.session(session.id)?.observe(event));
+  }
   if (mem.rerankCalibration?.status === "uncalibrated") {
     console.error(`[pa-memory] reranker ${mem.rerankCalibration.model} has no calibration profile; recall thresholds may be off`);
   }
@@ -150,14 +187,22 @@ export function apply(ctx: Context, config: Config): void {
   const canWrite = (sessionId?: string) => config.mainSessionId === "" || sessionId === config.mainSessionId;
 
   const [deep, feedback] = createMemoryTools(mem, { llm: chat, trust: "user", sourcePrefix: "dsh:feedback" });
-  const register = (t: typeof deep, params: Record<string, unknown>, when?: (context: AgentContext) => boolean) =>
+  const register = (t: typeof deep, params: ParameterSchemaSpec, when?: (context: AgentContext) => boolean) =>
     ctx.tools.register(
       defineTool({
         name: t.name,
         description: t.description,
         parameters: params,
         output: { schema: { type: "string" }, render: (_a: unknown, value: string) => [{ type: "text", text: value }] },
-        execute: async (args: Record<string, unknown>) => t.execute({ ...args } as never),
+        async execute(args: Record<string, unknown>, exec: AgentContext) {
+          const answer = await t.execute({ ...args } as never);
+          const sid = exec?.agent?.session.id;
+          if (t !== deep || !config.dayLogDir || !sid || !config.recentDialogueReaders?.includes(sid)) return answer;
+          const queries = [args.query, ...(Array.isArray(args.subQueries) ? args.subQueries : [])]
+            .filter((query): query is string => typeof query === "string");
+          const recent = searchRecentDialogue(config.dayLogDir, queries, process.env.TZ || DEFAULT_TIME_ZONE);
+          return recent.length ? `${answer}\n近七天的对话摘录（原话，仅供参考）：\n${JSON.stringify(recent)}` : answer;
+        },
       }),
       { when },
     );
@@ -170,6 +215,7 @@ export function apply(ctx: Context, config: Config): void {
   if (config.feedback) {
     register(feedback, {
       action: { type: "string", required: true, enum: ["invalidate", "amend", "add"] },
+      doNotRecord: { type: "boolean", description: "用户说「别记」时用 invalidate 并设为 true。有编号就填编号，还没记过就只填要排除的 text。" },
       factId: { type: "string", description: "EXACT fact ID shown in brackets in <pa-memory-recall>, when the target fact is there." },
       targetQuery: { type: "string", description: "Fallback query to locate the target fact when factId is unknown." },
       text: { type: "string", description: "Updated or new fact text (required for amend/add)." },
@@ -178,16 +224,17 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   // Run after pa-agentmsg adds its inbox batch, in either plugin load order.
-  ctx.on("agent/pre-step", async (payload: AgentContext & { signal?: AbortSignal }, next: () => Promise<{ kind: string; messages: Msg[] }>) => {
+  ctx.on("agent/pre-step", async (payload: AgentContext & { signal?: AbortSignal }, next: () => Promise<PreStepDecision>) => {
     const decision = await next();
-    if (!config.autoRecall || decision.kind !== "enter" || payload.signal?.aborted) return decision;
+    if (!config.autoRecall || night?.session(payload.agent?.session.id) || decision.kind !== "enter" || payload.signal?.aborted) return decision;
     const users: string[] = [];
     const other: string[] = [];
     let hasInbox = false;
     for (const message of decision.messages) {
-      const kind = message.source?.kind;
+      const source = message.source as Msg["source"];
+      const kind = source?.kind;
       if (!kind || kind === recallSource || kind === MEMORY_RECALL_SOURCE || !config.recallKinds.includes(kind)) continue;
-      if (kind === "pa-agentmsg" && message.source?.token) continue;
+      if (kind === "pa-agentmsg" && source?.token) continue;
       const text = messageText(message).trim();
       if (!text) continue;
       (kind === "user" ? users : other).push(text);
@@ -218,11 +265,11 @@ export function apply(ctx: Context, config: Config): void {
       content: [{ type: "text", text: formatRecallBlock(hits.map((h) => h.fact)) }],
       source: { kind: recallSource, form: "recall" },
     } as never);
-    return { ...decision, messages: [...decision.messages, injection as Msg] };
+    return { ...decision, messages: [...decision.messages, injection as UserMessage] };
   }, { prepend: true });
 
   if (config.staging || config.dayLogDir) {
-    const writeLog = config.dayLogDir && createDayLogWriter(config.dayLogDir, process.env.TZ || DEFAULT_TIME_ZONE, config.dayLog);
+    const writeLog = config.dayLogDir && createDayLogWriter(config.dayLogDir, process.env.TZ || DEFAULT_TIME_ZONE, config.dayLog ?? DEFAULT_DAY_LOG);
     const turns = new Map<string, number>();
     const users = new Map<string, Map<string, string>>();
     ctx.on("session/event", (session: { id: string }, event: SessionEvent) => {
