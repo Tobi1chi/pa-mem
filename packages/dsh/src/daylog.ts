@@ -5,7 +5,8 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import type { SessionEntry } from "@pa-mem/core";
-import { DEFAULT_REPLY_TOOLS, logText, toDreamingEntries, type DayLogRecord } from "./daylog-entries.ts";
+import { DEFAULT_REPLY_TOOLS, replyText, toDreamingEntries, type DayLogRecord } from "./daylog-entries.ts";
+import { findSnippets, groupTurns, overviewItem, recordText, speakerOf, splitParts, turnLines, turnView, type Positioned } from "./daylog-view.ts";
 
 export const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 export const DEFAULT_DAY_LOG = { keepDays: 365, maxMB: 200 };
@@ -216,125 +217,183 @@ export function restoreDreamProgress(dir: string, checkpoint: string) {
   writeProgress(dir, current);
 }
 
-const rawPageChars = 6000;
-function rawEntry(record: DayLogRecord, date: string, offset: number) {
-  const { ts: at, sessionId } = record;
-  const ref = `daylog:${date}:${offset}`;
-  switch (record.type) {
-    case "user/message":
-      return { ref, at, speaker: record.source.kind === "user" ? "用户" : record.source.kind, sessionId, text: logText(record.content) };
-    case "assistant/message":
-      return { ref, at, speaker: "PA", sessionId, text: logText(record.content, "") };
-    case "tool/result":
-      return { ref, at, speaker: "历史工具结果", sessionId, text: logText(record.content), callId: record.callId };
-    case "tool/call":
-      return { ref, at, speaker: "PA 工具调用", sessionId, text: `${record.name} ${record.arguments}`, callId: record.callId };
-    case "turn/end":
-      return;
+const overviewChars = 9000;
+const searchChars = 6000;
+const resultChars = 6000;
+const refPattern = /^daylog:(\d{4}-\d{2}-\d{2}):(\d+)$/;
+
+function isLineStart(path: string, offset: number): boolean {
+  if (offset === 0) return true;
+  const fd = openSync(path, "r");
+  try {
+    const byte = Buffer.alloc(1);
+    return readSync(fd, byte, 0, 1, offset - 1) === 1 && byte[0] === 10;
+  } finally {
+    closeSync(fd);
   }
 }
 
-export function createDreamDayLog(dir: string, date: string) {
+/**
+ * The night's view of the raw day log, by turns. The overview lists turns and moves the progress
+ * cursor; turn and result reads expand what the overview listed. Refs stay raw byte offsets.
+ */
+export function createDreamDayLog(dir: string, date: string,
+  options: { timeZone?: string; replyTools?: readonly string[] } = {}) {
+  const replyTools = new Set(options.replyTools ?? DEFAULT_REPLY_TOOLS);
+  const clock = new Intl.DateTimeFormat("sv-SE", {
+    timeZone: options.timeZone ?? DEFAULT_TIME_ZONE, hour: "2-digit", minute: "2-digit",
+  });
   const previous = readProgress(dir);
   const days = files(dir).filter(name => name.slice(0, 10) < date).flatMap(name => {
     const stat = statSync(join(dir, name), { throwIfNoEntry: false });
     if (!stat) return [];
     const saved = previous[name];
     const offset = sameFile(saved, stat) && saved.offset <= stat.size ? saved.offset : 0;
-    const chars = offset === saved?.offset && sameFile(saved, stat) ? saved.chars : undefined;
     return [{ date: name.slice(0, 10), path: join(dir, name), size: stat.size,
-      cursor: { offset, chars, dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs },
-      seen: new Map<number, number>(), boundaries: new Set([0, offset]) }];
+      cursor: { offset, dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs } as FileProgress }];
   });
-  const partial = new Map(days.flatMap(day => day.cursor.chars ? [[day.date, {
-    offset: day.cursor.offset, chars: day.cursor.chars,
-  }] as const] : []));
+  type Day = (typeof days)[number];
   const pages = new Map<string, () => void>();
   const unfinished = () => days.filter(day => day.cursor.offset < day.size)
-    .map(day => ({ date: day.date, from: day.cursor.offset, ...(day.cursor.chars ? { chars: day.cursor.chars } : {}) }));
+    .map(day => ({ date: day.date, from: day.cursor.offset }));
 
-  function page(args: { date?: string; offset?: number; chars?: number; from?: string; to?: string }, query?: string) {
-    const from = args.from ? Date.parse(args.from) : -Infinity;
-    const to = args.to ? Date.parse(args.to) : Infinity;
-    if (Number.isNaN(from) || Number.isNaN(to) || from >= to) return "请提供有效的起止时间。";
-    const sequential = !query && !args.date && !args.from && !args.to;
-    const selected = args.date || (sequential ? unfinished()[0]?.date : undefined);
-    const rows: NonNullable<ReturnType<typeof rawEntry>>[] = [];
-    let chars = 0;
-    let next: { date: string; offset: number; chars?: number } | undefined;
-    const acknowledge: (() => void)[] = [];
-    for (const day of days) {
-      if (selected && day.date !== selected) continue;
-      // Offsets are only accepted at known line boundaries.
-      const start = args.offset ?? (sequential ? day.cursor.offset : 0);
-      if (!day.boundaries.has(start)) return "请用工具返回的 offset 续读。";
-      let position = start;
-      const fragment = partial.get(day.date);
-      const atStart = start === fragment?.offset ? fragment.chars : 0;
-      if (args.chars && args.chars !== atStart) return "请用工具返回的 chars 续读。";
-      const cursor = scanFile(day.path, (record, end) => {
-        const offset = position;
-        position = end;
-        const timestamp = Date.parse(record.ts);
-        const entry = rawEntry(record, day.date, offset);
-        if (timestamp < from || timestamp >= to || (query && !entry?.text.toLowerCase().includes(query))) return;
-        if (entry) {
-          const skip = offset === start ? args.chars ?? (sequential ? atStart : 0) : 0;
-          const text = entry.text.slice(skip);
-          const overhead = JSON.stringify({ ...entry, text: "" }).length;
-          const size = JSON.stringify(text).length + overhead;
-          if (chars && chars + size > rawPageChars) {
-            next = { date: day.date, offset };
-            return false;
-          }
-          if (!query && size > rawPageChars) {
-            // Keep a single unusually long raw record resumable without advancing past it.
-            const chunk = [...text].slice(0, 700).join("");
-            rows.push({ ...entry, text: chunk });
-            const continuation = { date: day.date, offset, chars: skip + chunk.length };
-            acknowledge.push(() => {
-              partial.set(day.date, continuation);
-              if (day.cursor.offset === offset) day.cursor.chars = continuation.chars;
-            });
-            next = continuation;
-            return false;
-          }
-          rows.push({ ...entry, text: query && size > rawPageChars ? text.slice(0, 700) : text });
-          chars += size;
-        }
-        day.boundaries.add(end);
-        if (!query) acknowledge.push(() => {
-          if (offset < day.cursor.offset) return;
-          day.seen.set(offset, end);
-          while (day.seen.has(day.cursor.offset)) {
-            const current = day.cursor.offset;
-            day.cursor.offset = day.seen.get(current)!;
-            day.seen.delete(current);
-            const pending = partial.get(day.date);
-            day.cursor.chars = pending?.offset === day.cursor.offset ? pending.chars : undefined;
-          }
-          if (partial.get(day.date)?.offset === offset) partial.delete(day.date);
-        });
-      }, start, day.size);
-      if (cursor && !sameFile(day.cursor, cursor)) throw new Error("原始日志在整理期间被替换。");
-      if (next) {
-        day.boundaries.add(next.offset);
+  function scan(day: Day, from = 0): Positioned[] {
+    const records: Positioned[] = [];
+    let position = from;
+    const cursor = scanFile(day.path, (record, end) => {
+      records.push({ offset: position, end, record });
+      position = end;
+    }, from, day.size);
+    if (cursor && !sameFile(day.cursor, cursor)) throw new Error("原始日志在整理期间被替换。");
+    return records;
+  }
+
+  function locate(ref: string): { day: Day; offset: number } | undefined {
+    const match = refPattern.exec(ref.trim());
+    const day = match && days.find(d => d.date === match[1]);
+    const offset = Number(match?.[2]);
+    return day && offset < day.size && isLineStart(day.path, offset) ? { day, offset } : undefined;
+  }
+
+  /** A listed turn moves the cursor only when the cursor sits inside it, so progress stays contiguous. */
+  function advance(day: Day, listed: readonly [start: number, next: number][]) {
+    for (const [start, next] of listed) {
+      if (start <= day.cursor.offset && next > day.cursor.offset) day.cursor.offset = next;
+    }
+  }
+
+  function overview(args: { date?: string; from?: string }): string {
+    let day: Day | undefined;
+    let start = 0;
+    if (args.from) {
+      const found = locate(args.from);
+      if (!found) return "from 请填 daylog_overview 返回的 next。";
+      ({ day, offset: start } = found);
+    } else if (args.date) {
+      day = days.find(d => d.date === args.date);
+      if (!day) return `没有 ${args.date} 之前可读的日志。`;
+    } else {
+      day = days.find(d => d.cursor.offset < d.size);
+      if (!day) return "日志都看过了。";
+      start = day.cursor.offset;
+    }
+    const records = scan(day, start);
+    const turns = groupTurns(records);
+    const scanned = records.at(-1)?.end ?? start;
+    const items: NonNullable<ReturnType<typeof overviewItem>>[] = [];
+    const listed: [number, number][] = [];
+    let size = 0;
+    let next: number | undefined;
+    for (const [index, turn] of turns.entries()) {
+      const item = overviewItem(turn, turnLines(turn, day.date, replyTools), day.date, clock);
+      const cost = item ? JSON.stringify(item).length : 0;
+      if (items.length && size + cost > overviewChars) {
+        next = turn.start;
         break;
       }
-      // A trailing partial line was not returned. Leave it for the next night.
+      if (item) items.push(item);
+      size += cost;
+      listed.push([turn.start, turns[index + 1]?.start ?? scanned]);
     }
-    const text = JSON.stringify({ records: rows, next });
-    if (!query) pages.set(text, () => acknowledge.forEach(advance => advance()));
+    const current = day;
+    const later = days.filter(d => d !== current && d.cursor.offset < d.size).map(d => d.date);
+    const quiet = listed.length - items.length;
+    const text = JSON.stringify({
+      date: day.date, turns: items,
+      ...(quiet ? { quiet } : {}),
+      ...(next !== undefined ? { next: `daylog:${day.date}:${next}`, left: turns.length - listed.length } : {}),
+      ...(later.length ? { unread: later } : {}),
+    });
+    pages.set(text, () => advance(current, listed));
     return text;
   }
 
+  function turn(args: { ref: string }): string {
+    const found = locate(args.ref ?? "");
+    if (!found) return "ref 请填日志目录里的 turn 或任一条 daylog ref。";
+    const whole = groupTurns(scan(found.day)).find(t => t.records.some(r => r.offset === found.offset));
+    if (!whole) return "找不到这条 ref 所在的一轮。";
+    return JSON.stringify(turnView(whole, turnLines(whole, found.day.date, replyTools), found.day.date, clock));
+  }
+
+  function result(args: { ref: string; part?: number; query?: string }): string {
+    const found = locate(args.ref ?? "");
+    let hit: DayLogRecord | undefined;
+    if (found) scanFile(found.day.path, record => { hit = record; return false; }, found.offset, found.day.size);
+    if (!found || !hit || hit.type === "turn/end") return "找不到这条记录。";
+    const record = hit;
+    const text = record.type === "tool/call" && replyTools.has(record.name)
+      ? (() => { try { return replyText(record.arguments) ?? record.arguments; } catch { return record.arguments; } })()
+      : recordText(record);
+    const head = { ref: args.ref.trim(), at: record.ts, speaker: speakerOf(record, replyTools).speaker };
+    const query = args.query?.trim();
+    if (query) {
+      const { matches, snippets, hidden } = findSnippets(text, query, 200, resultChars);
+      return JSON.stringify({ ...head, query, chars: text.length, matches, snippets, ...(hidden ? { hidden } : {}) });
+    }
+    const parts = splitParts(text, resultChars);
+    const part = Math.max(1, Math.floor(args.part ?? 1));
+    if (part > parts.length) return `这条只有 ${parts.length} 段。`;
+    return JSON.stringify({ ...head, part, parts: parts.length, text: parts[part - 1] });
+  }
+
+  function search(args: { query: string; from?: string; to?: string }): string {
+    const query = args.query?.trim().toLowerCase();
+    if (!query) return "请填写搜索词。";
+    const from = args.from ? Date.parse(args.from) : -Infinity;
+    const to = args.to ? Date.parse(args.to) : Infinity;
+    if (Number.isNaN(from) || Number.isNaN(to) || from >= to) return "请提供有效的起止时间。";
+    const rows: { ref: string; at: string; speaker: string; text: string }[] = [];
+    let size = 0;
+    let more = false;
+    outer: for (const day of days) {
+      for (const turn of groupTurns(scan(day))) {
+        for (const line of turnLines(turn, day.date, replyTools)) {
+          const at = Date.parse(line.at);
+          if (at < from || at >= to) continue;
+          const candidates = [{ ref: line.ref, at: line.at, speaker: line.speaker, text: line.text }];
+          if (line.result) candidates.push({ ref: line.result.ref, at: line.result.at, speaker: "工具结果", text: line.result.text });
+          for (const candidate of candidates) {
+            const index = candidate.text.toLowerCase().indexOf(query);
+            if (index < 0) continue;
+            const text = candidate.text.length <= 300 ? candidate.text
+              : (index > 120 ? "…" : "") + candidate.text.slice(Math.max(0, index - 120), index + query.length + 120) + "…";
+            const row = { ...candidate, text };
+            size += JSON.stringify(row).length;
+            if (rows.length && size > searchChars) {
+              more = true;
+              break outer;
+            }
+            rows.push(row);
+          }
+        }
+      }
+    }
+    return JSON.stringify({ records: rows, ...(more ? { more } : {}) });
+  }
+
   return {
-    read: page,
-    search: (args: { query: string; from?: string; to?: string }) => {
-      const query = args.query.trim().toLowerCase();
-      return query ? page(args, query) : "请填写搜索词。";
-    },
-    unfinished,
+    overview, turn, result, search, unfinished,
     acknowledge(text: string) {
       pages.get(text)?.();
       pages.delete(text);

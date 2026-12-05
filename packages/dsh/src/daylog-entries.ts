@@ -31,7 +31,7 @@ interface PositionedEntry {
   completedAt: number;
 }
 
-function replyText(raw: string): string | undefined {
+export function replyText(raw: string): string | undefined {
   // DSH preserves the model's raw arguments, including invalid JSON on a failed call.
   const args = JSON.parse(raw) as { text?: unknown; options?: unknown };
   if (typeof args?.text !== "string" || !args.text.trim()) return undefined;

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { createDreamTools, createMemoryTools, PaMemory } from "../src/index.ts";
 
 const now = new Date("2026-12-02T00:10:00+08:00");
-const log = { read: () => "", search: () => "", unfinished: () => [] };
+const log = { overview: () => "", turn: () => "", result: () => "", search: () => "", unfinished: () => [] };
 const make = (mem: PaMemory, limits?: { adds: number; changes: number }) => {
   const run = createDreamTools(mem, log, { date: "2026-12-02", now, limits });
   return Object.assign(run, {
@@ -25,7 +25,7 @@ test("evidence must come from tool results in this run, including external resul
   const run = make(mem);
   const proposal = { op: "add", text: "资料在工作台", evidence: [{ ref: rawRef, quote: "我把资料 放在工作台了" }] };
   assert.match(await run.call("memory_propose", proposal), /已返回的工具结果/);
-  run.recordToolResult({ tool: "daylog_read", text: userQuote, sources: [{ ...quote, at, text: userQuote, trust: "user" }] });
+  run.recordToolResult({ tool: "daylog_turn", text: userQuote, sources: [{ ...quote, at, text: userQuote, trust: "user" }] });
   assert.match(await run.call("memory_propose", { ...proposal, evidence: [...proposal.evidence, { ref: rawRef, quote: "我把钥匙丢了" }] }), /未接受/);
   assert.match(await run.call("memory_propose", { ...proposal, evidence: [{ ref: "daylog:wrong", quote: userQuote }] }), /未接受/);
   assert.match(await run.call("memory_propose", proposal), /已接受/);
@@ -58,7 +58,7 @@ test("negatives from explicit feedback close the fact and block replay", async t
   assert.ok(mem.getFact(fact.id)?.invalidAt);
   assert.equal(mem.listNegatives()[0]?.text, fact.text);
   const run = make(mem);
-  run.recordToolResult({ tool: "daylog_read", text: userQuote, sources: [{ ref: rawRef, at, text: userQuote, trust: "user" }] });
+  run.recordToolResult({ tool: "daylog_turn", text: userQuote, sources: [{ ref: rawRef, at, text: userQuote, trust: "user" }] });
   assert.match(await run.call("memory_propose", { op: "add", text: "工作台放了资料", evidence: [quote] }), /别记记录/);
   assert.match(await feedback.execute({ action: "invalidate", text: "还没保存的话", doNotRecord: true }), /以后别记/);
   assert.equal(mem.listNegatives().length, 2);
@@ -85,7 +85,7 @@ test("supersede, merge and invalidate use source timestamps and the per-night ch
   const first = old("资料在柜子里");
   const second = old("设计草稿用蓝色文件夹");
   const run = make(mem, { adds: 1, changes: 1 });
-  run.recordToolResult({ tool: "daylog_read", text: userQuote, sources: [
+  run.recordToolResult({ tool: "daylog_turn", text: userQuote, sources: [
     { ref: "old", at: "2026-11-29T10:00:00Z", text: userQuote, trust: "user" },
     { ref: rawRef, at, text: userQuote, trust: "user" },
   ] });
