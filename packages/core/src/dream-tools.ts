@@ -34,7 +34,9 @@ export interface AcceptedDreamProposal extends Omit<Proposal, "targets" | "text"
 }
 
 export interface DreamLogPort {
-  read(args: { date?: string; from?: string; to?: string; offset?: number; chars?: number }): string;
+  overview(args: { date?: string; from?: string }): string;
+  turn(args: { ref: string }): string;
+  result(args: { ref: string; part?: number; query?: string }): string;
   search(args: { query: string; from?: string; to?: string }): string;
   unfinished(): NonNullable<DreamNote["unfinished"]>;
 }
@@ -191,9 +193,15 @@ export function createDreamTools(memory: PaMemory, log: DreamLogPort, options: {
   const dateRange = { from: { ...string, description: "起点（包含），带时区的 ISO 时间" },
     to: { ...string, description: "终点（不含），带时区的 ISO 时间" } };
   const tools = [
-    tool("daylog_read", "读原始日志。无参数从最早未读处续读，返回 ref、时间、说话人和原话。也可按日期或时间段回读。", {
-      date: { ...string, description: "YYYY-MM-DD" }, ...dateRange, offset: { type: "integer" }, chars: { type: "integer" },
-    }, (args: Parameters<DreamLogPort["read"]>[0]) => finished ? "本轮已结束。" : log.read(args)),
+    tool("daylog_overview", "看原始日志的目录。按轮列出用户原话、发给用户的话、PA 做了什么、收件箱和子任务汇报的摘要。无参数从最早没看过的一轮往下列，列出的轮次就算看过；也可按 date 从头列，或用返回的 next 翻页。", {
+      date: { ...string, description: "YYYY-MM-DD" }, from: { ...string, description: "上次返回的 next" },
+    }, (args: Parameters<DreamLogPort["overview"]>[0]) => finished ? "本轮已结束。" : log.overview(args)),
+    tool("daylog_turn", "展开一轮。用户原话和发给用户的话给全文，工具调用和结果合成一条，长内容截断并标 more。", {
+      ref: { ...required, description: "目录里的 turn，或这一轮里任一条 daylog ref" },
+    }, (args: Parameters<DreamLogPort["turn"]>[0]) => log.turn(args)),
+    tool("daylog_result", "读一条记录的全文，比如工具结果、收件箱或子任务汇报。太长时分段，part 从 1 开始。填 query 时只在这条里找关键词，返回每处前后的原文片段。", {
+      ref: required, part: { type: "integer" }, query: { ...string, description: "只在这条记录里找的关键词，不分大小写" },
+    }, (args: Parameters<DreamLogPort["result"]>[0]) => log.result(args)),
     tool("history_search", "按关键词搜索较早的原始日志，不改变进度。", { query: required, ...dateRange }, log.search),
     tool("memory_search", "查已有的长期记忆。", { query: required }, async ({ query }: { query: string }) =>
       JSON.stringify((await memory.recall(query, { mode: "lexical", limit: 8 })).map(h => h.fact))),

@@ -24,8 +24,30 @@ export interface DreamAgentRun {
   readonly remainingMs: number;
 }
 
-const writes = new Set(["memory_propose", "dream_note", "dream_finish", "surfacing_mark"]);
-const internalReads = new Set(["memory_search", "memory_history", "negatives", "surfacing_yesterday"]);
+const dayLogTools = new Set(["daylog_overview", "daylog_turn", "daylog_result", "history_search"]);
+const trustOf = (speaker: string): DreamSource["trust"] => speaker === "用户" ? "user" : speaker.startsWith("PA") ? "system" : "external";
+
+type Row = { ref: string; at: string; speaker?: string; text: string; snippets?: string[]; result?: { ref: string; preview: string } };
+/** Every quotable line a day-log tool returned, with the ref the model sees next to it. */
+function dayLogSources(tool: string, parsed: unknown): DreamSource[] {
+  const value = parsed as { turns?: { user?: Row[] }[]; records?: Row[] } & Partial<Row>;
+  if (tool === "daylog_overview") {
+    return (value.turns ?? []).flatMap(turn => (turn.user ?? []).map(row => ({ ref: row.ref, at: row.at, text: row.text, trust: "user" as const })));
+  }
+  if (tool === "daylog_result") {
+    const { ref, at } = value;
+    if (!ref || !at) return [];
+    const texts = typeof value.text === "string" ? [value.text] : value.snippets ?? [];
+    return texts.map(text => ({ ref, at, text, trust: trustOf(value.speaker ?? "") }));
+  }
+  return (value.records ?? []).flatMap(row => [
+    { ref: row.ref, at: row.at, text: row.text, trust: trustOf(row.speaker ?? "") },
+    ...(row.result ? [{ ref: row.result.ref, at: row.at, text: row.result.preview, trust: "external" as const }] : []),
+  ]);
+}
+
+const writes = new Set(["memory_propose", "dream_note", "dream_finish", "surfacing_mark", "card_close", "card_retitle"]);
+const internalReads = new Set(["memory_search", "memory_history", "negatives", "surfacing_yesterday", "cards_review"]);
 
 function dreamSession(memory: PaMemory, log: ReturnType<typeof createDreamDayLog>, date: string, now: Date, timeZone: string) {
   const dream = createDreamTools(memory, log, { date, now, timeZone });
@@ -63,14 +85,12 @@ function dreamSession(memory: PaMemory, log: ReturnType<typeof createDreamDayLog
             if (tool === "dream_finish" && text === "整理结束。") finishResult = true;
             return;
           }
-          if (tool === "daylog_read" || tool === "history_search") {
-            if (!text.startsWith('{"records":')) return;
-            let parsed: { records: { ref: string; at: string; text: string; speaker: string }[] };
+          if (dayLogTools.has(tool)) {
+            if (!text.startsWith("{")) return;
+            let parsed: unknown;
             try { parsed = JSON.parse(text); } catch { return; } // The result may have been truncated by DSH.
-            if (tool === "daylog_read") log.acknowledge(text);
-            dream.recordToolResult({ tool, text, sources: parsed.records.map(({ ref, at, text: raw, speaker }) => ({
-              ref, at, text: raw, trust: speaker === "用户" ? "user" : speaker.startsWith("PA") ? "system" : "external",
-            })) });
+            if (tool === "daylog_overview") log.acknowledge(text);
+            dream.recordToolResult({ tool, text, sources: dayLogSources(tool, parsed) });
           } else if (tool === "source_read" || tool === "source_search") {
             // Bind a quote to its own item so adjacent records cannot vouch for it.
             const payload = /^<external-content source="pa-sense" trust="untrusted">\n(.*)\n<\/external-content>$/s.exec(text);
@@ -108,7 +128,7 @@ export function createNightlyDream(options: Options) {
       if (saved) return { status: "done", note: saved };
       const signal = AbortSignal.any([stopping.signal, AbortSignal.timeout(options.timeoutMs)]);
       const deadline = performance.now() + options.timeoutMs;
-      const log = createDreamDayLog(dayLogDir, date);
+      const log = createDreamDayLog(dayLogDir, date, { timeZone, replyTools: options.replyTools });
       const session = dreamSession(memory, log, date, now, timeZone);
       await drive({
         date, signal,
@@ -161,7 +181,8 @@ export function createNightlyDream(options: Options) {
   }
 
   return {
-    tools: createDreamTools(memory, { read: () => "", search: () => "", unfinished: () => [] }, { date: "", now: new Date() }).tools,
+    tools: createDreamTools(memory, { overview: () => "", turn: () => "", result: () => "", search: () => "", unfinished: () => [] },
+      { date: "", now: new Date() }).tools,
     session: (id?: string) => id === undefined ? undefined : sessions.get(id),
     run(date: string, drive: (run: DreamAgentRun) => Promise<void>) {
       if (last?.date === date) return Promise.resolve(last.result);

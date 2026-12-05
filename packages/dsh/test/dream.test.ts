@@ -57,9 +57,9 @@ test("only returned pages advance on dream_finish and unfinished dates resume th
   try {
     const first = await f.runner.run(date, async run => {
       const s = session(f, run, "fresh-1");
-      const page = JSON.parse(await s.call("daylog_read"));
-      assert.equal(page.records[0].ref, "daylog:2026-11-30:0");
-      await s.call("daylog_read", {}, false);
+      const page = JSON.parse(await s.call("daylog_overview"));
+      assert.equal(page.turns[0].user[0].ref, "daylog:2026-11-30:0");
+      await s.call("daylog_overview", {}, false);
       await s.call("dream_note");
       await s.call("dream_finish");
       s.end("blocked"); // The driver refuses the extra step after the finish result.
@@ -72,8 +72,8 @@ test("only returned pages advance on dream_finish and unfinished dates resume th
     assert.ok(JSON.parse(readFileSync(checkpoint, "utf8"))["2026-11-30.jsonl"].offset > 0);
     const next = await f.runner.run("2026-12-03", async run => {
       const s = session(f, run, "fresh-2");
-      const page = JSON.parse(await s.call("daylog_read"));
-      assert.equal(page.records[0].ref, "daylog:2026-12-01:0");
+      const page = JSON.parse(await s.call("daylog_overview"));
+      assert.equal(page.turns[0].user[0].ref, "daylog:2026-12-01:0");
       await s.call("dream_note");
       await s.call("dream_finish");
       s.end();
@@ -90,7 +90,7 @@ test("the existing pipeline retries all unread logs after a failed session and d
   try {
     const outcome = await f.runner.run(date, async run => {
       const s = session(f, run, "interrupted");
-      const { records: [record] } = JSON.parse(await s.call("daylog_read"));
+      const { turns: [{ user: [record] }] } = JSON.parse(await s.call("daylog_overview"));
       const proposal = await s.call("memory_propose", { op: "add", text, evidence: [{ ref: record.ref, quote: record.text }] });
       assert.match(proposal, /已接受/);
       await s.call("dream_note");
@@ -112,7 +112,7 @@ test("timeout starts fallback, and a failed fallback leaves the checkpoint untou
   try {
     const outcome = await f.runner.run(date, async run => {
       const s = session(f, run, "timed-out");
-      await s.call("daylog_read");
+      await s.call("daylog_overview");
       // Run the real timeout with a referenced handle so node:test waits for the abort.
       await new Promise<void>(resolve => {
         const guard = setTimeout(resolve, 1000);
@@ -123,5 +123,45 @@ test("timeout starts fallback, and a failed fallback leaves the checkpoint untou
     assert.equal(f.prompts.length, 1);
     assert.equal(existsSync(join(work.path, file)), false);
     assert.equal(f.memory.getDreamNote(date), undefined);
+  } finally { await f.runner.close(); f.memory.close(); }
+});
+
+test("quotes from a turn view and a full result count as evidence; PA lines alone do not", async () => {
+  using work = mkdtempDisposableSync(join(tmpdir(), "pa-dream-evidence-"));
+  const f = fixture(work.path);
+  const write = createDayLogWriter(work.path, "Asia/Shanghai", { keepDays: 0, maxMB: 0 });
+  const s0 = { sessionId: "pa-main", turn: 2 };
+  const ts = "2026-12-01T11:00:00Z";
+  write({ ...s0, type: "user/message", id: "u2", ts, source: { kind: "user" }, content: [{ type: "text", text: "我下周三去苏州出差" }] });
+  write({ ...s0, type: "tool/call", step: 1, callId: "c1", name: "mail_read", ts, arguments: '{"id":"mail:9"}' });
+  write({ ...s0, type: "tool/result", step: 1, id: "r1", callId: "c1", isError: false, ts,
+    content: [{ type: "text", text: "酒店确认：苏州园区店，入住 12 月 9 日。" + "附加条款".repeat(200) }] });
+  write({ ...s0, type: "turn/end", ts });
+  try {
+    const outcome = await f.runner.run(date, async run => {
+      const s = session(f, run, "evidence");
+      const overview = JSON.parse(await s.call("daylog_overview", { date: "2026-12-01" }));
+      const turnRef = overview.turns.at(-1).turn;
+      const view = JSON.parse(await s.call("daylog_turn", { ref: turnRef }));
+      const user = view.records.find((r: { speaker: string }) => r.speaker === "用户");
+      const tool = view.records.find((r: { speaker: string }) => r.speaker === "PA 工具");
+      assert.match(await s.call("memory_propose", { op: "add", text: "用户下周三去苏州出差。",
+        evidence: [{ ref: user.ref, quote: "下周三去苏州出差" }] }), /已接受/);
+      assert.match(await s.call("memory_propose", { op: "add", text: "苏州出差住园区店。",
+        evidence: [{ ref: tool.result.ref, quote: "苏州园区店" }] }), /已接受/);
+      const full = JSON.parse(await s.call("daylog_result", { ref: tool.result.ref }));
+      assert.match(await s.call("memory_propose", { op: "add", text: "酒店合同有附加条款。",
+        evidence: [{ ref: tool.result.ref, quote: full.text.slice(-20) }] }), /已接受/);
+      const hit = JSON.parse(await s.call("daylog_result", { ref: tool.result.ref, query: "入住" }));
+      assert.match(await s.call("memory_propose", { op: "add", text: "酒店 12 月 9 日入住。",
+        evidence: [{ ref: tool.result.ref, quote: hit.snippets[0].slice(0, 30) }] }), /已接受/);
+      assert.match(await s.call("memory_propose", { op: "add", text: "PA 读过邮件。",
+        evidence: [{ ref: tool.ref, quote: "mail_read" }] }), /未接受/);
+      await s.call("dream_note");
+      await s.call("dream_finish");
+      s.end();
+    });
+    assert.equal(outcome.status, "done");
+    assert.equal(f.memory.listActiveFacts().length, 4);
   } finally { await f.runner.close(); f.memory.close(); }
 });
