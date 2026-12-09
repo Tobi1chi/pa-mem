@@ -17,7 +17,7 @@ export const PA_MEMORY_GUIDE = [
   "用户的个人信息（经历、物品、人际关系、日程、偏好、身体状况等）只保存在长期记忆里；当前文件夹、文件系统、环境变量和网络上都没有，不要去那些地方找。",
   "- 每轮开始前系统已自动检索过记忆：对话尾部的 <pa-memory-recall> 就是本轮检索结果。先看它够不够：问题需要的个人信息已经在里面，就直接据此回答，不要再调用 memory_deep_search 去“确认一下”或“看看还有没有别的细节”。",
   "- 本轮没有 <pa-memory-recall>，说明已经查过、没有相关记忆。",
-  "- 只有说得出具体缺了哪项个人信息时才调用 memory_deep_search 补查：问题涉及的某个人、某天的安排或某个约束在召回里完全没有，用户要列全某一类信息，或用户要求再找找、问以前的情况。把缺的方面拆成子查询一次查完；每轮最多 2 次。",
+  "- 只有说得出具体缺了哪项个人信息时才调用 memory_deep_search 补查：问题涉及的某个人、某天的安排或某个约束在召回里完全没有，用户要列全某一类信息，或用户追问最初原因、先后顺序、改口前旧值、落选方案等摘要可能省去的原话细节（deep_search 会同时回读原始对话记录）。把缺的方面拆成子查询一次查完；每轮最多 2 次。",
   "- 补查后仍然没有，就是记忆里没有：直接说不知道或请用户补充，不要猜，也不要换地方找。",
   "- 只有问题本身需要外部公共信息（地点、营业时间、价格、新闻、技术资料）时才联网或用其他工具。",
   "</pa-memory-guide>",
@@ -55,12 +55,13 @@ export function createMemoryTools(
     query: string;
     subQueries?: string[];
     includeHistory?: boolean;
+    includeRaw?: boolean;
     limit?: number;
   }> = {
     name: "memory_deep_search",
     effect: "read",
     description:
-      "Bypass planner gate to deep-search long-term memory (and optionally closed/archived history & same-day staging notes). Use ONLY when <pa-memory-recall> missed needed personal facts or user asks to double-check/search past records.",
+      "Bypass planner gate to deep-search long-term memory, closed/archived history, same-day staging notes, and lossless chronological raw user utterances (for verifying exact rationale, ordering, prior values, or details compressed away in summaries). Use ONLY when <pa-memory-recall> missed needed personal facts or details.",
     parameters: {
       type: "object",
       properties: {
@@ -76,30 +77,64 @@ export function createMemoryTools(
           description:
             "Set true ONLY when user explicitly asks about past/previous/archived history (e.g. 'before moving', 'previous phone'). Keep false when asking about current active status.",
         },
+        includeRaw: {
+          type: "boolean",
+          description:
+            "Set false only if you explicitly want summaries without raw user utterances (default true).",
+        },
         limit: { type: "number", description: "Max hits to return (default 12; use 12-15 for multi-intent or aggregation)." },
       },
       required: ["query"],
     },
     async execute(args) {
+      const query = String(args.query ?? "");
+      const subQueries = Array.isArray(args.subQueries) ? args.subQueries.map(String) : undefined;
       const hits = await memory.deepSearch({
-        query: String(args.query ?? ""),
-        subQueries: Array.isArray(args.subQueries) ? args.subQueries.map(String) : undefined,
+        query,
+        subQueries,
         includeHistory: args.includeHistory === true,
         limit: typeof args.limit === "number" ? Math.max(args.limit, 10) : 12,
         sessionId: opts.sessionId,
       });
-      if (hits.length === 0) return "未在长期记忆或历史记录中找到相关条目。";
       const shown = new Set(hits.map((h) => h.fact.id));
       const previous = memory.previousVersions(hits.filter((h) => !h.fact.invalidAt && !h.via.includes("staging")).map((h) => h.fact.id));
-      return hits
-        .map((h) => {
-          const f = h.fact;
-          const date = factDate(f);
-          const status = f.invalidAt ? ` [已失效于 ${f.invalidAt.slice(0, 10)}]` : f.archivedAt ? " [历史归档]" : "";
-          const tag = h.via.includes("staging") ? "[今日便签]" : `[${f.id}]`;
-          return [`- ${tag} (${date})${status} ${f.text}`, ...formatPreviousVersions(previous.get(f.id), shown)].join("\n");
-        })
-        .join("\n");
+      const sourceIds: string[] = [];
+      for (const h of hits) {
+        if (h.fact.sourceIds?.length) sourceIds.push(...h.fact.sourceIds);
+        for (const p of previous.get(h.fact.id) ?? []) {
+          if (p.sourceIds?.length) sourceIds.push(...p.sourceIds);
+        }
+      }
+      const rawEpisodes =
+        args.includeRaw === false
+          ? []
+          : await memory.searchRawEpisodes({ query, subQueries, sourceIds, limit: 4 });
+
+      if (hits.length === 0 && rawEpisodes.length === 0) return "未在长期记忆或历史记录中找到相关条目。";
+
+      const sections: string[] = [];
+      if (hits.length > 0) {
+        sections.push(
+          hits
+            .map((h) => {
+              const f = h.fact;
+              const date = factDate(f);
+              const status = f.invalidAt ? ` [已失效于 ${f.invalidAt.slice(0, 10)}]` : f.archivedAt ? " [历史归档]" : "";
+              const tag = h.via.includes("staging") ? "[今日便签]" : `[${f.id}]`;
+              return [`- ${tag} (${date})${status} ${f.text}`, ...formatPreviousVersions(previous.get(f.id), shown)].join("\n");
+            })
+            .join("\n"),
+        );
+      }
+      if (rawEpisodes.length > 0) {
+        const rawLines = rawEpisodes.map((ep) => {
+          const tsLabel = ep.ts.slice(0, 16).replace("T", " ");
+          const body = [...ep.text].length > 350 ? `${[...ep.text].slice(0, 350).join("")}…` : ep.text;
+          return `- [原话 #${ep.seq} · ${tsLabel}] ${body}`;
+        });
+        sections.push(`相关原始对话记录（按时间从早到晚，供核对原因、细节与先后顺序）：\n${rawLines.join("\n")}`);
+      }
+      return sections.join("\n\n");
     },
   };
 

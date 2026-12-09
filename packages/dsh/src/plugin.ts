@@ -210,6 +210,7 @@ export function apply(ctx: Context, config: Config): void {
     query: { type: "string", required: true, description: "Primary search query covering the user's question." },
     subQueries: { type: "array", items: { type: "string" }, description: "Up to 5 short concrete sub-queries covering every angle/entity/constraint of the question." },
     includeHistory: { type: "boolean", description: "true only when the user asks about past/previous history." },
+    includeRaw: { type: "boolean", description: "Include lossless chronological raw user utterances (default true)." },
     limit: { type: "number", description: "Max hits (default 12)." },
   });
   if (config.feedback) {

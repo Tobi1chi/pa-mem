@@ -153,6 +153,23 @@ export interface SessionEntry {
   trust?: Trust;
 }
 
+export interface RawEpisode {
+  seq: number;
+  id: string;
+  ts: string;
+  source: string;
+  trust: Trust;
+  text: string;
+}
+
+export interface RawEpisodeSearchOptions {
+  query: string;
+  subQueries?: string[];
+  /** Source message IDs from recalled facts to look up directly alongside lexical search. */
+  sourceIds?: string[];
+  limit?: number;
+}
+
 export interface RecallHit {
   fact: MemoryFact;
   score: number;

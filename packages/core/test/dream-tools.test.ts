@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { createDreamTools, createMemoryTools, PaMemory } from "../src/index.ts";
+import { createDreamTools, createMemoryTools, PaMemory, SCHEMA_VERSION } from "../src/index.ts";
 
 const now = new Date("2026-12-02T00:10:00+08:00");
 const log = { overview: () => "", turn: () => "", result: () => "", search: () => "", unfinished: () => [] };
@@ -118,6 +118,6 @@ test("an existing v4 database migrates in place and preserves provenance.ref", (
     assert.deepEqual(migrated.factEvidence(f.id), []);
     assert.deepEqual(migrated.listNegatives(), []);
     assert.equal(migrated.getDreamNote("2026-12-02"), undefined);
-    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, 5);
+    assert.equal(db.prepare("PRAGMA user_version").get()?.user_version, SCHEMA_VERSION);
   } finally { migrated.close(); }
 });

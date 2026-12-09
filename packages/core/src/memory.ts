@@ -30,6 +30,7 @@ import {
 import { calibrateReranker, findRerankProfile, type RerankProfile } from "./rerank-profile.ts";
 import { decodeFloat32, encodeFloat32, openMemoryDb, tx } from "./schema.ts";
 import { buildGrams, cosineSimilarity, escapeLike, factKey, ftsExpr, isTrivialQuery, normKey, scoreText } from "./text.ts";
+import { isTrust } from "./types.ts";
 import type {
   AddStagingNoteInput,
   DeepSearchOptions,
@@ -46,6 +47,8 @@ import type {
   NewFactInput,
   QueryPlan,
   QueryPlannerPort,
+  RawEpisode,
+  RawEpisodeSearchOptions,
   RecallHit,
   RecallOptions,
   RerankerPort,
@@ -187,6 +190,87 @@ export function mergeLanesRoundRobin(first: RecallHit[], lanes: RecallHit[][], l
   return out;
 }
 
+interface VectorIndex {
+  ids: string[];
+  idToRow: Map<string, number>;
+  dim: number;
+  /** Contiguous L2-normalized row-major Float32 matrix: row i occupies [i*dim, (i+1)*dim). */
+  matrix: Float32Array;
+}
+
+function normalizeVector(vec: Float32Array): Float32Array | null {
+  if (vec.length === 0) return null;
+  let sumSq = 0;
+  for (let i = 0; i < vec.length; i++) {
+    const x = vec[i]!;
+    sumSq += x * x;
+  }
+  if (sumSq === 0) return null;
+  const inv = 1 / Math.sqrt(sumSq);
+  const out = new Float32Array(vec.length);
+  for (let i = 0; i < vec.length; i++) out[i] = vec[i]! * inv;
+  return out;
+}
+
+function buildVectorIndex(entries: Map<string, Float32Array>): VectorIndex {
+  const ids: string[] = [];
+  const valid: Float32Array[] = [];
+  let dim = 0;
+  for (const [id, vec] of entries.entries()) {
+    if (vec.length === 0) continue;
+    if (dim === 0) dim = vec.length;
+    if (vec.length !== dim) continue;
+    ids.push(id);
+    valid.push(vec);
+  }
+  const idToRow = new Map<string, number>();
+  const matrix = new Float32Array(ids.length * dim);
+  for (let row = 0; row < ids.length; row++) {
+    idToRow.set(ids[row]!, row);
+    const vec = valid[row]!;
+    let sumSq = 0;
+    for (let j = 0; j < dim; j++) {
+      const x = vec[j]!;
+      sumSq += x * x;
+    }
+    if (sumSq === 0) continue;
+    const inv = 1 / Math.sqrt(sumSq);
+    const base = row * dim;
+    for (let j = 0; j < dim; j++) matrix[base + j] = vec[j]! * inv;
+  }
+  return { ids, idToRow, dim, matrix };
+}
+
+function scanVectorIndex(
+  index: VectorIndex,
+  queryVec: Float32Array,
+  floor: number,
+): Array<{ factId: string; score: number }> {
+  if (index.ids.length === 0 || index.dim === 0 || queryVec.length !== index.dim) return [];
+  const qUnit = normalizeVector(queryVec);
+  if (!qUnit) return [];
+  const { ids, dim, matrix } = index;
+  const hits: Array<{ factId: string; score: number }> = [];
+  for (let row = 0; row < ids.length; row++) {
+    const base = row * dim;
+    let dot = 0;
+    for (let j = 0; j < dim; j++) dot += matrix[base + j]! * qUnit[j]!;
+    if (dot >= floor) hits.push({ factId: ids[row]!, score: dot });
+  }
+  return hits;
+}
+
+function cosineInIndex(index: VectorIndex, factId: string, qUnit: Float32Array): number | null {
+  if (index.dim === 0 || qUnit.length !== index.dim) return null;
+  const row = index.idToRow.get(factId);
+  if (row === undefined) return null;
+  const base = row * index.dim;
+  const { matrix, dim } = index;
+  let dot = 0;
+  for (let j = 0; j < dim; j++) dot += matrix[base + j]! * qUnit[j]!;
+  return dot;
+}
+
 export class PaMemory {
   private readonly db: DatabaseSync;
   private readonly embedder?: EmbedderPort;
@@ -203,6 +287,7 @@ export class PaMemory {
   private embCache = new Map<string, Float32Array>();
   private embCacheModel: string | null = null;
   private embCacheLoaded = false;
+  private embIndex: VectorIndex | null = null;
 
   private snapshotBaseText: string | null = null;
   private staticEntityKeys = new Set<string>();
@@ -355,7 +440,7 @@ export class PaMemory {
         if (p.op !== "invalidate" && this.matchesNegative(p.text, p.vector)) throw new Error("整理期间别记记录已改变。");
         if (p.op === "invalidate") {
           this.db.prepare("UPDATE facts SET invalid_at=?, invalid_reason=? WHERE id=?").run(at, p.text, p.id);
-          this.embCache.delete(p.id);
+          this.deleteCachedEmb(p.id);
         } else {
           const prior = p.targets[0];
           const { entities, tags } = normalizeEntityTagSplit(p.entities ?? prior?.entities ?? [], p.tags ?? prior?.tags ?? []);
@@ -482,7 +567,7 @@ export class PaMemory {
         const m = missing[i]!;
         stmt.run(m.id, model, v.length, encodeFloat32(v));
         if (this.embCacheLoaded && this.embCacheModel === model && m.invalid_at === null && m.archived_at === null) {
-          this.embCache.set(m.id, v);
+          this.setCachedEmb(m.id, v);
         }
       }
     });
@@ -568,7 +653,7 @@ export class PaMemory {
       const stmt = this.db.prepare("UPDATE facts SET archived_at = ? WHERE id = ? AND archived_at IS NULL");
       for (const r of rows) {
         stmt.run(nowIso, r.id);
-        this.embCache.delete(r.id);
+        this.deleteCachedEmb(r.id);
       }
     });
     return rows.length;
@@ -715,9 +800,20 @@ export class PaMemory {
     limit = 8,
     scope?: ScopeFilter,
   ): Promise<{ entities: string[]; facts: MemoryFact[] }> {
+    const { entities, facts } = await this.findTailHintsInternal(query, limit, scope);
+    return { entities, facts };
+  }
+
+  private async findTailHintsInternal(
+    query: string,
+    limit = 8,
+    scope?: ScopeFilter,
+  ): Promise<{ entities: string[]; facts: MemoryFact[]; queryVec: Float32Array | null }> {
     this.ensureSnapshotLoaded();
     const includeHistory = Boolean(scope?.includeInvalidated || scope?.includeArchived);
-    if (this.totalActiveEntityCount <= this.maxStaticEntities && !includeHistory) return { entities: [], facts: [] };
+    if (this.totalActiveEntityCount <= this.maxStaticEntities && !includeHistory) {
+      return { entities: [], facts: [], queryVec: null };
+    }
     const isOffDir = (e: string): boolean => {
       if (isValueLikeEntity(e)) return false;
       const k = normKey(e);
@@ -728,9 +824,19 @@ export class PaMemory {
     const lexQuery = query.replace(/\d+/g, " ");
     const lexical = this.lexicalSearch(lexQuery, null, 12, scope).map((x) => x.fact);
     let vector: MemoryFact[] = [];
+    let queryVec: Float32Array | null = null;
     if (this.embedder) {
       try {
-        vector = (await this.vectorSearch(query, null, 8, this.defaultVectorFloor, scope)).map((x) => x.fact);
+        await this.syncEmbeddings(scope);
+        const vecRes = await this.vectorSearchWithVec(
+          query,
+          null,
+          Math.max(limit * 3, 24),
+          this.defaultVectorFloor,
+          scope,
+        );
+        queryVec = vecRes.queryVec;
+        vector = vecRes.hits.map((x) => x.fact);
       } catch {
         /* degrade to literal + lexical hints */
       }
@@ -749,7 +855,7 @@ export class PaMemory {
       push(vector[i]);
     }
     const entities = [...new Set(facts.flatMap((f) => f.entities.filter(isOffDir)))];
-    return { entities, facts };
+    return { entities, facts, queryVec };
   }
 
   /** Back-compat sync variant: literal + lexical lanes only, entity names only. */
@@ -911,6 +1017,9 @@ export class PaMemory {
       relGap?: number;
       poolLimit?: number;
       scope: ScopeFilter;
+      precomputedVec?: Float32Array | null;
+      precomputedIndex?: VectorIndex | null;
+      skipSync?: boolean;
     },
   ): Promise<RecallHit[]> {
     let mode = cfg.mode;
@@ -918,10 +1027,23 @@ export class PaMemory {
     const lexRanked = this.lexicalSearch(query, cfg.tagFilter, poolLimit, cfg.scope);
 
     let vecRanked: Array<{ fact: MemoryFact; score: number }> = [];
+    let queryVec: Float32Array | null = cfg.precomputedVec ?? null;
+    let vecIndex: VectorIndex | null = cfg.precomputedIndex ?? null;
     if (mode !== "lexical" && this.embedder) {
       try {
-        await this.syncEmbeddings(cfg.scope);
-        vecRanked = await this.vectorSearch(query, cfg.tagFilter, poolLimit, cfg.vectorFloor, cfg.scope);
+        if (!cfg.skipSync) await this.syncEmbeddings(cfg.scope);
+        const vecRes = await this.vectorSearchWithVec(
+          query,
+          cfg.tagFilter,
+          poolLimit,
+          cfg.vectorFloor,
+          cfg.scope,
+          queryVec,
+          vecIndex,
+        );
+        vecRanked = vecRes.hits;
+        queryVec = vecRes.queryVec;
+        vecIndex = vecRes.index;
       } catch (err) {
         this.onDegrade?.("embedder", err);
         mode = "lexical";
@@ -932,9 +1054,10 @@ export class PaMemory {
       ...lexRanked.slice(0, 3).map((x) => x.fact.id),
       ...vecRanked.slice(0, 3).map((x) => x.fact.id),
     ];
-    const hop1Facts = this.expandOneHop(seedIds, cfg.tagFilter, 6, cfg.scope);
+    const hop1Facts = this.expandOneHop(seedIds, cfg.tagFilter, 6, cfg.scope, queryVec, vecIndex);
     const candidates = this.fuseCandidatesRrf(lexRanked, vecRanked, hop1Facts, poolLimit);
     if (candidates.length === 0) return [];
+    this.backfillVectorScores(candidates, vecIndex, queryVec);
 
     if (mode === "lexical") {
       return candidates.filter((c) => c.lexicalScore >= 1).slice(0, cfg.limit);
@@ -1021,11 +1144,26 @@ export class PaMemory {
       : [q];
     const lanes = [...new Set(rawLanes)];
 
+    // Batch-embed all deep-search lanes in one call instead of N separate requests.
+    let laneVecs: Array<Float32Array | null> = lanes.map(() => null);
+    let sharedIndex: VectorIndex | null = null;
+    let effectiveMode = mode;
+    if (effectiveMode !== "lexical" && this.embedder) {
+      try {
+        await this.syncEmbeddings(scope);
+        laneVecs = await this.embedQueries(lanes);
+        sharedIndex = this.getVectorIndex(this.embedder.model, scope);
+      } catch (err) {
+        this.onDegrade?.("embedder", err);
+        effectiveMode = "lexical";
+      }
+    }
+
     const laneResults = await Promise.all(
-      lanes.map((lane) =>
+      lanes.map((lane, idx) =>
         this.recallSingleShot(lane, {
           limit: Math.max(limit, 10),
-          mode,
+          mode: effectiveMode,
           tagFilter: null,
           rerankThreshold: 0.35,
           vectorFloor: 0.26,
@@ -1033,6 +1171,9 @@ export class PaMemory {
           relGap: 0.28,
           poolLimit: 16,
           scope,
+          precomputedVec: laneVecs[idx] ?? null,
+          precomputedIndex: sharedIndex,
+          skipSync: true,
         }),
       ),
     );
@@ -1187,7 +1328,7 @@ export class PaMemory {
         this.db
           .prepare("UPDATE facts SET invalid_at = ?, invalid_reason = ? WHERE id = ? AND invalid_at IS NULL")
           .run(now, "user_feedback", target!.id);
-        this.embCache.delete(target!.id);
+        this.deleteCachedEmb(target!.id);
         return input.doNotRecord ? this.insertNegative(target!.text, source, now) : undefined;
       });
       if (negativeId) await this.embedNegative(negativeId, target.text);
@@ -1370,7 +1511,7 @@ export class PaMemory {
     const entityIndex = this.buildEntityIndex();
     const stagingNotes = this.listStagingNotes();
     const todayNotesText = stagingNotes.length > 0 ? this.formatStagingNotesForPlanner(stagingNotes) : undefined;
-    const tail = await this.findTailHints(query, 8, cfg.scope);
+    const tail = await this.findTailHintsInternal(query, 8, cfg.scope);
 
     let plan = await this.planner!.plan(query, {
       entityIndex,
@@ -1451,7 +1592,14 @@ export class PaMemory {
     let dirVecs: Float32Array[];
     try {
       await this.syncEmbeddings(cfg.scope);
-      dirVecs = await this.embedQueries(searchLanes);
+      if (tail.queryVec) {
+        const lanesToEmbed = searchLanes.filter((lane) => lane !== query);
+        const embedded = lanesToEmbed.length > 0 ? await this.embedQueries(lanesToEmbed) : [];
+        let cursor = 0;
+        dirVecs = searchLanes.map((lane) => (lane === query ? tail.queryVec! : embedded[cursor++]!));
+      } else {
+        dirVecs = await this.embedQueries(searchLanes);
+      }
     } catch (err) {
       this.onDegrade?.("embedder", err);
       const lexHits = await this.recallSingleShot(query, {
@@ -1465,8 +1613,7 @@ export class PaMemory {
       return { plan, hits: [...stagingHits, ...lexHits].slice(0, effectiveLimit) };
     }
 
-    const embMap = this.getActiveOrScopedEmbeddings(this.embedder!.model, cfg.scope);
-    const decodedEmbs = [...embMap.entries()].map(([factId, vec]) => ({ factId, vec }));
+    const vecIndex = this.getVectorIndex(this.embedder!.model, cfg.scope);
     const isHistorical = Boolean(cfg.scope.includeInvalidated || cfg.scope.includeArchived);
     const baseFloor = Math.max(cfg.rerankThreshold, 0.54);
     const primaryFloor = isAgg || isHistorical ? Math.min(baseFloor, 0.48) : baseFloor;
@@ -1479,11 +1626,7 @@ export class PaMemory {
         const qVec = dirVecs[idx]!;
         const lexRanked = this.lexicalSearch(dir, cfg.tagFilter, perDirPool, cfg.scope);
 
-        const topMatches: Array<{ factId: string; score: number }> = [];
-        for (const row of decodedEmbs) {
-          const sim = cosineSimilarity(qVec, row.vec);
-          if (sim >= cfg.vectorFloor) topMatches.push({ factId: row.factId, score: sim });
-        }
+        const topMatches = scanVectorIndex(vecIndex, qVec, cfg.vectorFloor);
         topMatches.sort((a, b) => b.score - a.score);
         const candidateSlice = topMatches.slice(0, perDirPool * 2);
         const factLookup = this.getFactsMap(candidateSlice.map((m) => m.factId));
@@ -1496,9 +1639,10 @@ export class PaMemory {
         }
 
         const seedIds = [...lexRanked.slice(0, 2).map((x) => x.fact.id), ...topVec.slice(0, 2).map((x) => x.fact.id)];
-        const hop1 = this.expandOneHop(seedIds, cfg.tagFilter, isAgg ? 6 : 4, cfg.scope);
+        const hop1 = this.expandOneHop(seedIds, cfg.tagFilter, isAgg ? 6 : 4, cfg.scope, qVec, vecIndex);
         const cands = this.fuseCandidatesRrf(lexRanked, topVec, hop1, perDirPool);
         if (cands.length === 0) return [] as RecallHit[];
+        this.backfillVectorScores(cands, vecIndex, qVec);
 
         let reranked;
         try {
@@ -1606,6 +1750,10 @@ export class PaMemory {
       .prepare("INSERT INTO dreaming_runs (id, status, started_at, consolidated, new_facts) VALUES (?, 'running', ?, ?, 0)")
       .run(runId, nowIso, filtered.length);
 
+    // Persist lossless user utterances before Stage 1 so deep search can always verify details,
+    // rationale, and chronological order even if Dreaming compresses or drops an item.
+    this.recordRawEpisodes(filtered);
+
     try {
       // Determine maximum allowable trust from session entries
       const hasUserEntry = filtered.some((e) => (e.trust ?? (e.role === "user" ? "user" : "system")) === "user");
@@ -1617,11 +1765,21 @@ export class PaMemory {
         now, timeZone: opts.timeZone, knownKeys: this.listKnownKeys(),
         earlierContext: opts.earlierContext === undefined ? undefined : earlier,
       });
-      const rawDrafts = await llm.complete({ system: draftPrompt.system, user: draftPrompt.user, json: true, reason: true });
-      let drafts = parseDraftDreamingOutput(rawDrafts);
-      if (earlier.length) {
-        const userIds = new Set(filtered.flatMap((entry, i) => entry.role === "user" ? [`m${i + 1}`] : []));
-        drafts = drafts.filter(draft => draft.src.some(id => userIds.has(id)));
+      const extractDrafts = async (): Promise<ExtractedDraft[]> => {
+        const rawDrafts = await llm.complete({ system: draftPrompt.system, user: draftPrompt.user, json: true, reason: true });
+        let parsed = parseDraftDreamingOutput(rawDrafts);
+        if (earlier.length) {
+          const userIds = new Set(filtered.flatMap((entry, i) => entry.role === "user" ? [`m${i + 1}`] : []));
+          parsed = parsed.filter(draft => draft.src.some(id => userIds.has(id)));
+        }
+        return parsed;
+      };
+      let drafts = await extractDrafts();
+      if (drafts.length === 0) {
+        const userChars = filtered.filter((e) => e.role === "user").reduce((sum, e) => sum + e.text.trim().length, 0);
+        if (userChars >= 60) {
+          drafts = await extractDrafts();
+        }
       }
 
       if (drafts.length === 0) {
@@ -1873,7 +2031,7 @@ export class PaMemory {
         this.db
           .prepare("UPDATE facts SET invalid_at = ?, invalid_reason = ? WHERE id = ? AND invalid_at IS NULL")
           .run(now, "user_invalidate", c.factId);
-        this.embCache.delete(c.factId);
+        this.deleteCachedEmb(c.factId);
       });
       return null;
     }
@@ -1977,7 +2135,7 @@ export class PaMemory {
       );
       for (const oldId of row.supersedes) {
         closeStmt.run(row.createdAt, row.id, "superseded", oldId);
-        this.embCache.delete(oldId);
+        this.deleteCachedEmb(oldId);
       }
     }
 
@@ -2169,6 +2327,15 @@ export class PaMemory {
     return fact.tags.some((t) => tagFilter.has(normKey(t)));
   }
 
+  private setCachedEmb(factId: string, vec: Float32Array): void {
+    this.embCache.set(factId, vec);
+    this.embIndex = null;
+  }
+
+  private deleteCachedEmb(factId: string): void {
+    if (this.embCache.delete(factId)) this.embIndex = null;
+  }
+
   private getActiveOrScopedEmbeddings(model: string, scope?: ScopeFilter): Map<string, Float32Array> {
     if (scope?.includeInvalidated || scope?.includeArchived) {
       const rows = this.db
@@ -2185,6 +2352,7 @@ export class PaMemory {
 
     if (!this.embCacheLoaded || this.embCacheModel !== model) {
       this.embCache.clear();
+      this.embIndex = null;
       const rows = this.db
         .prepare(
           `SELECT e.fact_id, e.vec FROM fact_embeddings e
@@ -2197,6 +2365,26 @@ export class PaMemory {
       this.embCacheLoaded = true;
     }
     return this.embCache;
+  }
+
+  private getVectorIndex(model: string, scope?: ScopeFilter): VectorIndex {
+    if (scope?.includeInvalidated || scope?.includeArchived) {
+      return buildVectorIndex(this.getActiveOrScopedEmbeddings(model, scope));
+    }
+    const map = this.getActiveOrScopedEmbeddings(model);
+    if (!this.embIndex) this.embIndex = buildVectorIndex(map);
+    return this.embIndex;
+  }
+
+  private backfillVectorScores(candidates: RecallHit[], index: VectorIndex | null, queryVec: Float32Array | null): void {
+    if (!index || !queryVec || index.ids.length === 0) return;
+    const qUnit = normalizeVector(queryVec);
+    if (!qUnit) return;
+    for (const cand of candidates) {
+      if (cand.vectorScore > 0) continue;
+      const sim = cosineInIndex(index, cand.fact.id, qUnit);
+      if (sim !== null && sim > 0) cand.vectorScore = sim;
+    }
   }
 
   private fuseCandidatesRrf(
@@ -2301,23 +2489,173 @@ export class PaMemory {
     return scored.sort((a, b) => b.score - a.score).slice(0, topK);
   }
 
-  private async vectorSearch(
+  /** Persist lossless user utterances for deep-search provenance and chronological verification. */
+  recordRawEpisodes(entries: SessionEntry[]): number {
+    const clean = filterSessionForDreaming(entries).filter(
+      (e) => e.role === "user" && (e.trust ?? "user") !== "external" && e.text.trim().length > 0,
+    );
+    if (clean.length === 0) return 0;
+    let stored = 0;
+    tx(this.db, () => {
+      const ins = this.db.prepare(
+        "INSERT OR IGNORE INTO raw_episodes (id, ts, source, trust, text) VALUES (?, ?, ?, ?, ?)",
+      );
+      const insFts = this.db.prepare("INSERT INTO raw_episodes_fts (rowid, text) VALUES (?, ?)");
+      for (const e of clean) {
+        const text = e.text.trim();
+        if (this.matchesNegative(text)) continue;
+        const res = ins.run(e.id, e.ts, e.source, e.trust ?? "user", text);
+        if (res.changes > 0) {
+          insFts.run(Number(res.lastInsertRowid), text);
+          stored++;
+        }
+      }
+    });
+    return stored;
+  }
+
+  /**
+   * Search lossless user utterances by provenance sourceIds + FTS5/LIKE lexical match,
+   * optionally reranked to filter noise, and returned in chronological order.
+   */
+  async searchRawEpisodes(opts: RawEpisodeSearchOptions): Promise<RawEpisode[]> {
+    const q = opts.query.trim();
+    const limit = Math.max(1, Math.min(opts.limit ?? 4, 8));
+    const lanes = [...new Set([q, ...(opts.subQueries ?? []).map((s) => s.trim())].filter(Boolean))].slice(0, 6);
+    if (lanes.length === 0 && !(opts.sourceIds?.length)) return [];
+
+    interface RawRow {
+      rid: number;
+      id: string;
+      ts: string;
+      source: string;
+      trust: string;
+      text: string;
+    }
+
+    const byId = new Map<string, { ep: RawEpisode; fromProvenance: boolean; lexScore: number }>();
+    const addRow = (r: RawRow, fromProvenance: boolean, lexScore: number) => {
+      if (this.matchesNegative(r.text)) return;
+      const existing = byId.get(r.id);
+      if (existing) {
+        if (fromProvenance) existing.fromProvenance = true;
+        if (lexScore > existing.lexScore) existing.lexScore = lexScore;
+        return;
+      }
+      byId.set(r.id, {
+        ep: {
+          seq: r.rid,
+          id: r.id,
+          ts: r.ts,
+          source: r.source,
+          trust: isTrust(r.trust) ? r.trust : "user",
+          text: r.text,
+        },
+        fromProvenance,
+        lexScore,
+      });
+    };
+
+    // Lane A: direct provenance lookup from recalled facts' source_ids
+    const srcIds = [...new Set((opts.sourceIds ?? []).filter(Boolean))].slice(0, 24);
+    if (srcIds.length > 0) {
+      const ph = srcIds.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(`SELECT rid, id, ts, source, trust, text FROM raw_episodes WHERE id IN (${ph})`)
+        .all(...srcIds) as unknown as RawRow[];
+      for (const r of rows) addRow(r, true, 0);
+    }
+
+    // Lane B: FTS5 trigram + LIKE lexical scan across all raw_episodes
+    const gramsList = lanes.map((l) => buildGrams(l));
+    const candRids = new Set<number>();
+    const likeStmt = this.db.prepare("SELECT rid FROM raw_episodes WHERE lower(text) LIKE ? ESCAPE '\\' LIMIT 24");
+    for (const g of gramsList) {
+      if (g.fts.length > 0) {
+        try {
+          const rows = this.db
+            .prepare("SELECT rowid AS rid FROM raw_episodes_fts WHERE raw_episodes_fts MATCH ? LIMIT 32")
+            .all(ftsExpr(g.fts)) as unknown as Array<{ rid: number }>;
+          for (const r of rows) candRids.add(r.rid);
+        } catch {
+          /* ignore malformed FTS query */
+        }
+      }
+      for (const gram of g.like.slice(0, 12)) {
+        const rows = likeStmt.all(`%${escapeLike(gram)}%`) as unknown as Array<{ rid: number }>;
+        for (const r of rows) candRids.add(r.rid);
+      }
+    }
+
+    if (candRids.size > 0) {
+      const rids = [...candRids].slice(0, 60);
+      const ph = rids.map(() => "?").join(",");
+      const rows = this.db
+        .prepare(`SELECT rid, id, ts, source, trust, text FROM raw_episodes WHERE rid IN (${ph})`)
+        .all(...rids) as unknown as RawRow[];
+      for (const r of rows) {
+        let bestSc = 0;
+        for (const g of gramsList) {
+          const sc = scoreText(r.text, g);
+          if (sc > bestSc) bestSc = sc;
+        }
+        if (bestSc >= 1) addRow(r, false, bestSc);
+      }
+    }
+
+    if (byId.size === 0) return [];
+
+    // Cap candidate pool before optional reranking
+    const pool = [...byId.values()]
+      .sort((a, b) => Number(b.fromProvenance) - Number(a.fromProvenance) || b.lexScore - a.lexScore || b.ep.seq - a.ep.seq)
+      .slice(0, 12);
+
+    let chosen: RawEpisode[];
+    if (this.reranker && q) {
+      try {
+        const reranked = await this.reranker.rerank(
+          q,
+          pool.map((p) => p.ep.text),
+          Math.min(pool.length, Math.max(limit * 2, 6)),
+        );
+        const kept: Array<{ ep: RawEpisode; score: number }> = [];
+        for (const item of reranked) {
+          const cand = pool[item.index];
+          if (!cand) continue;
+          const floor = cand.fromProvenance ? 0.25 : 0.34;
+          if (item.score >= floor) kept.push({ ep: cand.ep, score: item.score });
+        }
+        chosen = kept
+          .sort((a, b) => b.score - a.score)
+          .slice(0, limit)
+          .map((x) => x.ep);
+      } catch (err) {
+        this.onDegrade?.("reranker", err);
+        chosen = pool.slice(0, limit).map((x) => x.ep);
+      }
+    } else {
+      chosen = pool.slice(0, limit).map((x) => x.ep);
+    }
+
+    // Chronological order so the agent can read progression, updates, and ordering directly
+    return chosen.sort((a, b) => a.ts.localeCompare(b.ts) || a.seq - b.seq);
+  }
+
+  private async vectorSearchWithVec(
     query: string,
     tagFilter: Set<string> | null,
     topK: number,
     floor: number,
     scope?: ScopeFilter,
-  ): Promise<Array<{ fact: MemoryFact; score: number }>> {
-    if (!this.embedder) return [];
-    const [qVec] = await this.embedQueries([query]);
-    if (!qVec) return [];
+    precomputedVec?: Float32Array | null,
+    precomputedIndex?: VectorIndex | null,
+  ): Promise<{ hits: Array<{ fact: MemoryFact; score: number }>; queryVec: Float32Array | null; index: VectorIndex | null }> {
+    if (!this.embedder) return { hits: [], queryVec: null, index: null };
+    const qVec = precomputedVec ?? (await this.embedQueries([query]))[0] ?? null;
+    if (!qVec) return { hits: [], queryVec: null, index: null };
 
-    const embMap = this.getActiveOrScopedEmbeddings(this.embedder.model, scope);
-    const rawHits: Array<{ factId: string; score: number }> = [];
-    for (const [factId, vec] of embMap.entries()) {
-      const sim = cosineSimilarity(qVec, vec);
-      if (sim >= floor) rawHits.push({ factId, score: sim });
-    }
+    const index = precomputedIndex ?? this.getVectorIndex(this.embedder.model, scope);
+    const rawHits = scanVectorIndex(index, qVec, floor);
     rawHits.sort((a, b) => b.score - a.score);
 
     const slice = rawHits.slice(0, topK * 3);
@@ -2329,7 +2667,17 @@ export class PaMemory {
       scored.push({ fact: f, score: r.score });
       if (scored.length >= topK) break;
     }
-    return scored;
+    return { hits: scored, queryVec: qVec, index };
+  }
+
+  private async vectorSearch(
+    query: string,
+    tagFilter: Set<string> | null,
+    topK: number,
+    floor: number,
+    scope?: ScopeFilter,
+  ): Promise<Array<{ fact: MemoryFact; score: number }>> {
+    return (await this.vectorSearchWithVec(query, tagFilter, topK, floor, scope)).hits;
   }
 
   private expandOneHop(
@@ -2337,6 +2685,8 @@ export class PaMemory {
     tagFilter: Set<string> | null,
     limit: number,
     scope?: ScopeFilter,
+    queryVec?: Float32Array | null,
+    vecIndex?: VectorIndex | null,
   ): MemoryFact[] {
     if (seedIds.length === 0) return [];
     const seen = new Set(seedIds);
@@ -2382,7 +2732,14 @@ export class PaMemory {
       scoreById.set(r.id, (scoreById.get(r.id) ?? 0) + weight);
     }
 
+    const qUnit = queryVec && vecIndex && vecIndex.ids.length > 0 ? normalizeVector(queryVec) : null;
     const rankedIds = [...scoreById.entries()]
+      .map(([id, idfScore]) => {
+        if (!qUnit || !vecIndex) return [id, idfScore] as const;
+        const sim = cosineInIndex(vecIndex, id, qUnit);
+        const combined = sim === null ? idfScore : idfScore * (0.4 + 0.6 * Math.max(0, sim));
+        return [id, combined] as const;
+      })
       .sort((a, b) => b[1] - a[1])
       .slice(0, limit * 3)
       .map(([id]) => id);

@@ -4,7 +4,7 @@ import {
   readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import type { SessionEntry } from "@pa-mem/core";
+import { buildGrams, scoreText, type SessionEntry } from "@pa-mem/core";
 import { DEFAULT_REPLY_TOOLS, replyText, toDreamingEntries, type DayLogRecord } from "./daylog-entries.ts";
 import { findSnippets, groupTurns, overviewItem, recordText, speakerOf, splitParts, turnLines, turnView, type Positioned } from "./daylog-view.ts";
 
@@ -179,6 +179,7 @@ function scanFile(path: string, line: (record: DayLogRecord, end: number) => boo
 export function searchRecentDialogue(dir: string, queries: string[], timeZone: string, now = Date.now()) {
   const terms = queries.map(q => q.trim().toLowerCase()).filter(Boolean);
   if (!terms.length) return [];
+  const gramsList = terms.map(t => buildGrams(t));
   const since = now - 7 * dayMs;
   const from = dateFormatter(timeZone).format(since);
   const records: DayLogRecord[] = [];
@@ -189,11 +190,23 @@ export function searchRecentDialogue(dir: string, queries: string[], timeZone: s
       records.push(record.type === "tool/result" ? { ...record, content: [] } : record);
     });
   }
-  return toDreamingEntries(records).reverse().map(({ entry }) => entry)
-    .filter(entry => entry.trust !== "external" && Date.parse(entry.ts) >= since
-      && terms.some(term => entry.text.toLowerCase().includes(term)))
-    .slice(0, 8).map(entry => ({ at: entry.ts, speaker: entry.role === "user" ? "用户" : "PA",
-      text: [...entry.text].slice(0, 300).join("") }));
+  const scored = toDreamingEntries(records).reverse().map(({ entry }) => entry)
+    .filter(entry => entry.trust !== "external" && Date.parse(entry.ts) >= since)
+    .map(entry => {
+      const lower = entry.text.toLowerCase();
+      let best = 0;
+      for (let i = 0; i < terms.length; i++) {
+        let sc = scoreText(entry.text, gramsList[i]!);
+        if (lower.includes(terms[i]!)) sc += 6;
+        if (sc > best) best = sc;
+      }
+      return { entry, score: best };
+    })
+    .filter(x => x.score >= 1)
+    .sort((a, b) => b.score - a.score || Date.parse(b.entry.ts) - Date.parse(a.entry.ts))
+    .slice(0, 8);
+  return scored.map(({ entry }) => ({ at: entry.ts, speaker: entry.role === "user" ? "用户" : "PA",
+    text: [...entry.text].slice(0, 300).join("") }));
 }
 
 function writeProgress(dir: string, progress: Progress) {

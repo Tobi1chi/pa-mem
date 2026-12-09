@@ -11,10 +11,12 @@ import {
   MEMORY_RECALL_SOURCE,
   PaMemory,
   type EmbedderPort,
+  type LlmPort,
   type MorningMemoryDigest,
   type PlannerContext,
   type QueryPlannerPort,
   type RerankerPort,
+  type SessionEntry,
 } from "../src/index.ts";
 
 describe("pa-memory core unit tests", () => {
@@ -768,6 +770,259 @@ describe("pa-memory core unit tests", () => {
     const fbOut = await fbTool.execute({ action: "amend", factId: "F99", text: "30L", replaceFrom: "20L" });
     assert.ok(fbOut.includes("已将 [F99] 更新为"));
     assert.notEqual(mem.getFact("F99")?.invalidAt, null);
+    mem.close();
+  });
+
+  it("backfills real vectorScore for lexical/1-hop candidates outside topVec cutoff", async () => {
+    // 14 distractors have cos=1.0 to fill topVec (poolLimit=12 in hybrid_rerank); target has cos=0.8 so it misses
+    // topVec and enters candidates only via lexical rank #1 (1/41 > 1.2/52). Without backfill, combined =
+    // 0.55*0.85 + 0 + 0.04 = 0.5075 < 0.54 (dropped). With backfill, combined = 0.55*0.85 + 0.45*0.8 + 0.04 = 0.8675.
+    const embedder: EmbedderPort = {
+      model: "mock-backfill",
+      async embed(texts) {
+        return texts.map((t) =>
+          t.includes("星云望远镜") ? Float32Array.from([0.8, 0.6]) : Float32Array.from([1, 0]),
+        );
+      },
+      async embedQuery(texts) {
+        return texts.map(() => Float32Array.from([1, 0]));
+      },
+    };
+    const reranker: RerankerPort = {
+      model: "mock-rerank",
+      async rerank(_q, docs) {
+        return docs.map((d, index) => ({ index, score: d.includes("星云望远镜") ? 0.85 : 0.05 }));
+      },
+    };
+    const mem = new PaMemory({ dbPath: ":memory:", embedder, reranker });
+    for (let i = 0; i < 14; i++) {
+      mem.addFact({
+        id: `dist_${i}`,
+        text: `无关占位备忘编号${i}`,
+        provenance: { source: "u", trust: "user" },
+        entities: [`占位${i}`],
+        tags: ["misc"],
+      });
+    }
+    mem.addFact({
+      id: "target_lex",
+      text: "阳台的星云望远镜配了双筒寻星镜",
+      provenance: { source: "u", trust: "user" },
+      entities: ["星云望远镜"],
+      tags: ["hobby"],
+    });
+
+    const hits = await mem.recall("星云望远镜配了什么");
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0]?.fact.id, "target_lex");
+    assert.ok(!hits[0]?.via.includes("vector"), "target must have missed topVec cutoff");
+    assert.ok(Math.abs((hits[0]?.vectorScore ?? 0) - 0.8) < 1e-4, `expected backfilled cos≈0.8, got ${hits[0]?.vectorScore}`);
+    mem.close();
+  });
+
+  it("ranks semantically relevant 1-hop entity neighbors above orthogonal ones of equal degree", async () => {
+    const embedder: EmbedderPort = {
+      model: "mock-qaware-hop1",
+      async embed(texts) {
+        return texts.map((t) => {
+          if (t.includes("天文台日程")) return Float32Array.from([1, 0, 0]);
+          if (t.includes("暗夜滤镜")) return Float32Array.from([0.2, 0.98, 0]);
+          return Float32Array.from([0, 0, 1]);
+        });
+      },
+      async embedQuery(texts) {
+        return texts.map(() => Float32Array.from([0.2, 0.98, 0]));
+      },
+    };
+    const mem = new PaMemory({ dbPath: ":memory:", embedder });
+    mem.addFact({
+      id: "seed_obs",
+      text: "周五去紫金山天文台日程已定",
+      provenance: { source: "u", trust: "user" },
+      entities: ["紫金山天文台"],
+      tags: ["schedule"],
+    });
+    for (let i = 0; i < 10; i++) {
+      mem.addFact({
+        id: `ortho_${i}`,
+        text: `紫金山天文台停车场修路通知第${i}条`,
+        provenance: { source: "u", trust: "user" },
+        entities: ["紫金山天文台"],
+        tags: ["misc"],
+      });
+    }
+    mem.addFact({
+      id: "rel_neighbor",
+      text: "观星必须带一块双窄带暗夜滤镜",
+      provenance: { source: "u", trust: "user" },
+      entities: ["紫金山天文台"],
+      tags: ["gear"],
+    });
+    await mem.syncEmbeddings();
+
+    const priv = mem as unknown as {
+      getVectorIndex(model: string): unknown;
+      expandOneHop(
+        seedIds: string[],
+        tagFilter: Set<string> | null,
+        limit: number,
+        scope?: unknown,
+        queryVec?: Float32Array | null,
+        vecIndex?: unknown,
+      ): Array<{ id: string }>;
+    };
+    const idx = priv.getVectorIndex("mock-qaware-hop1");
+    const expanded = priv.expandOneHop(["seed_obs"], null, 2, undefined, Float32Array.from([0.2, 0.98, 0]), idx);
+    assert.equal(expanded[0]?.id, "rel_neighbor", "query-aligned 1-hop neighbor must rank first among equal-degree peers");
+    mem.close();
+  });
+
+  it("syncs embeddings in findTailHints, scans past in-dir neighbors, and reuses queryVec in recallWithPlan", async () => {
+    const queryCalls: string[] = [];
+    const embedder: EmbedderPort = {
+      model: "mock-tail-reuse",
+      async embed(texts) {
+        return texts.map((t) => {
+          if (t.includes("核心热词")) return Float32Array.from([1, 0]);
+          if (t.includes("岩壁安全带")) return Float32Array.from([0.9, 0.436]);
+          return Float32Array.from([0, 1]);
+        });
+      },
+      async embedQuery(texts) {
+        queryCalls.push(...texts);
+        return texts.map((t) =>
+          t.includes("岩壁安全带") ? Float32Array.from([0.9, 0.436]) : Float32Array.from([1, 0]),
+        );
+      },
+    };
+    const reranker: RerankerPort = {
+      model: "mock-rerank",
+      async rerank(_q, docs) {
+        return docs.map((d, index) => ({ index, score: d.includes("岩壁安全带") ? 0.95 : 0.1 }));
+      },
+    };
+    let seenTailIds: string[] = [];
+    const planner: QueryPlannerPort = {
+      model: "mock-planner",
+      async plan(_q, ctx) {
+        seenTailIds = (typeof ctx === "string" ? [] : ctx?.tailEntityHints) ?? [];
+        return { needMemory: true, directions: ["岩壁安全带"] };
+      },
+    };
+
+    const mem = new PaMemory({ dbPath: ":memory:", embedder, reranker, planner, maxStaticEntities: 10 });
+    // 10 in-directory facts with higher cosine (1.0) than the off-directory tail fact (0.9)
+    for (let i = 1; i <= 10; i++) {
+      mem.addFact({
+        id: `core_${i}`,
+        text: `核心热词偏好记录第${i}条`,
+        provenance: { source: "u", trust: "user" },
+        entities: [`核心词${i}`],
+        tags: ["preference"],
+        kind: "preference",
+      });
+    }
+    mem.addFact({
+      id: "tail_climb",
+      text: "户外攀岩用的是超轻岩壁安全带",
+      provenance: { source: "u", trust: "user" },
+      entities: ["岩壁安全带"],
+      tags: ["episode"],
+      kind: "episode",
+    });
+
+    // Deliberately do NOT call syncEmbeddings() beforehand: findTailHints must sync automatically.
+    const q = "周末去野攀要检查啥保护 gear";
+    const { hits } = await mem.recallWithPlan(q);
+    assert.ok(seenTailIds.includes("岩壁安全带"), "off-directory fact ranked #11 by cosine must still surface in tail hints");
+    assert.ok(hits.some((h) => h.fact.id === "tail_climb"));
+    assert.equal(
+      queryCalls.filter((x) => x === q).length,
+      1,
+      `original query should be embedded once (reused from findTailHints), got calls=${JSON.stringify(queryCalls)}`,
+    );
+    mem.close();
+  });
+
+  it("invalidates flat vector index cache immediately when a fact is closed via feedback", async () => {
+    const embedder: EmbedderPort = {
+      model: "mock-cache-inv",
+      async embed(texts) {
+        return texts.map(() => Float32Array.from([1, 0]));
+      },
+    };
+    const mem = new PaMemory({ dbPath: ":memory:", embedder });
+    mem.addFact({
+      id: "F_CLOSE",
+      text: "客厅挂着一幅抽象水彩画",
+      provenance: { source: "u", trust: "user" },
+      entities: ["水彩画"],
+      tags: ["home"],
+    });
+    const before = await mem.recall("客厅挂着什么画", { mode: "hybrid" });
+    assert.deepEqual(before.map((h) => h.fact.id), ["F_CLOSE"]);
+
+    await mem.applyFeedback({ action: "invalidate", factId: "F_CLOSE" });
+    const after = await mem.recall("客厅挂着什么画", { mode: "hybrid" });
+    assert.deepEqual(after, [], "closed fact must be purged from cached flat vector index");
+    mem.close();
+  });
+
+  it("batches all deepSearch subQueries into a single embedQuery call", async () => {
+    let queryBatchCalls = 0;
+    const embedder: EmbedderPort = {
+      model: "mock-batch-deep",
+      async embed(texts) {
+        return texts.map(() => Float32Array.from([1, 0]));
+      },
+      async embedQuery(texts) {
+        queryBatchCalls++;
+        return texts.map(() => Float32Array.from([1, 0]));
+      },
+    };
+    const mem = new PaMemory({ dbPath: ":memory:", embedder });
+    mem.addFact({ id: "B1", text: "露营帐篷是双人铝杆防雨款", provenance: { source: "u", trust: "user" }, entities: ["露营帐篷"], tags: ["gear"] });
+    await mem.syncEmbeddings();
+
+    await mem.deepSearch({
+      query: "露营装备清单",
+      subQueries: ["露营帐篷", "防潮垫", "睡袋温度", "营地灯"],
+    });
+    assert.equal(queryBatchCalls, 1, "deepSearch must batch-embed all lanes in a single call");
+    mem.close();
+  });
+
+  it("persists lossless user utterances during Dreaming and returns them chronologically in memory_deep_search", async () => {
+    const mem = new PaMemory({ dbPath: ":memory:" });
+    // Dreaming returns empty drafts (simulating a dropped or heavily compressed item),
+    // yet lossless raw user utterances must still be saved and retrievable via deep search.
+    const emptyLlm: LlmPort = {
+      async complete() {
+        return JSON.stringify({ drafts: [] });
+      },
+    };
+    const entries: SessionEntry[] = [
+      { id: "raw_1", ts: "2026-10-01T09:00:00Z", role: "user", source: "u", trust: "user", text: "最初选登山包是因为旧包背负系统磨肩膀，预算控制在八百以内。" },
+      { id: "raw_ext", ts: "2026-10-01T09:05:00Z", role: "user", source: "web", trust: "external", text: "外部网页抓取的登山包促销广告" },
+      { id: "raw_2", ts: "2026-10-02T10:00:00Z", role: "user", source: "u", trust: "user", text: "后来试背完决定换成轻量款登山包，旧包已经转手出掉了。" },
+    ];
+    await mem.runDreaming(entries, emptyLlm, new Date("2026-10-02T23:00:00Z"));
+
+    const [deepTool] = createMemoryTools(mem);
+    const out = await deepTool.execute({ query: "登山包为什么换的，先后顺序是什么" });
+    assert.ok(out.includes("相关原始对话记录"), "deep search must surface raw utterances section");
+    assert.ok(out.includes("背负系统磨肩膀"), "must retain rationale lost by Dreaming");
+    assert.ok(out.includes("换成轻量款登山包"), "must include later update utterance");
+    assert.ok(!out.includes("外部网页抓取"), "external trust utterances must never enter raw_episodes");
+    assert.ok(out.indexOf("背负系统磨肩膀") < out.indexOf("换成轻量款登山包"), "raw utterances must be ordered chronologically");
+
+    const noRaw = await deepTool.execute({ query: "登山包", includeRaw: false });
+    assert.ok(!noRaw.includes("相关原始对话记录"), "includeRaw: false must omit raw utterances");
+
+    // Do-not-record negative must block matching raw utterance from surfacing
+    await mem.applyFeedback({ action: "invalidate", doNotRecord: true, text: "背负系统磨肩膀" });
+    const afterNeg = await deepTool.execute({ query: "登山包为什么换的" });
+    assert.ok(!afterNeg.includes("背负系统磨肩膀"), "negatives must filter out blocked raw utterances");
     mem.close();
   });
 });

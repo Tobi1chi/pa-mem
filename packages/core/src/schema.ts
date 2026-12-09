@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS facts (
@@ -118,6 +118,18 @@ CREATE TABLE IF NOT EXISTS dream_notes (
   date TEXT PRIMARY KEY,
   json TEXT NOT NULL
 );
+
+-- Lossless user utterance archive for deep-search provenance & ordering/detail verification
+CREATE TABLE IF NOT EXISTS raw_episodes (
+  rid     INTEGER PRIMARY KEY AUTOINCREMENT,
+  id      TEXT NOT NULL UNIQUE,
+  ts      TEXT NOT NULL,
+  source  TEXT NOT NULL,
+  trust   TEXT NOT NULL DEFAULT 'user',
+  text    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS raw_episodes_ts ON raw_episodes(ts, rid);
+CREATE VIRTUAL TABLE IF NOT EXISTS raw_episodes_fts USING fts5(text, tokenize = 'trigram');
 `;
 
 export function openMemoryDb(dbPath: string): DatabaseSync {
