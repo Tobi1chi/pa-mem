@@ -19,6 +19,31 @@ const rawRef = "daylog:2026-12-01:0";
 const quote = { ref: rawRef, quote: userQuote };
 const at = "2026-12-01T10:00:00Z";
 
+test("mobile edits use immutable versions and protect later corrections from undo", t => {
+  const mem = new PaMemory({ dbPath: ":memory:" });
+  t.after(() => mem.close());
+  const older = mem.addFact({ text: "资料放在工作台", provenance: { source: "test", trust: "user" } });
+  const batch = (date: string, original: typeof older, id: string) => mem.commitToolDream(
+    { date, added: [], changed: [], invalidated: [], questions: [] },
+    [{ id, op: "supersede", text: "资料在柜子里", targets: [original], trust: "user",
+      evidence: [{ ref: rawRef, quote: userQuote, at }] }],
+    now, date, "{}", "Asia/Shanghai",
+  );
+  batch("2026-12-01", older, "batch-fact");
+  assert.equal(mem.mobileMemory({ action: "undo", id: "tool:2026-12-01" }).status, 200);
+  assert.equal(mem.getFact(older.id)?.invalidAt, null);
+  assert.ok(mem.getFact("batch-fact")?.invalidAt);
+  batch("2026-12-02", older, "next-fact");
+  const edit = { action: "edit", id: "next-fact", version: "next-fact", text: "资料在书架上", requestId: "request" };
+  const first = mem.mobileMemory(edit);
+  assert.equal(first.status, 200);
+  assert.deepEqual(mem.mobileMemory(edit), first);
+  assert.equal(mem.mobileMemory({ ...edit, requestId: "different" }).status, 409);
+  assert.equal(mem.mobileMemory({ action: "undo", id: "tool:2026-12-02" }).status, 409);
+  assert.equal(mem.listActiveFacts().at(0)?.text, edit.text);
+  assert.equal(mem.mobileMemory({ action: "export" }).status, 200);
+});
+
 test("evidence must come from tool results in this run, including external results", async t => {
   const mem = new PaMemory({ dbPath: ":memory:" });
   t.after(() => mem.close());

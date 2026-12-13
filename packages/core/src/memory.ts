@@ -385,6 +385,114 @@ export class PaMemory {
       .all(id) as unknown as FactEvidence[];
   }
 
+  mobileMemory(input: { action: string; id?: string; category?: string; query?: string; offset?: number;
+    version?: string; text?: string; requestId?: string }) {
+    const category = (fact: MemoryFact) => {
+      if (fact.kind === "profile") return "人";
+      if (fact.kind === "preference") return "偏好";
+      if (fact.kind === "schedule") return "在跟的事";
+      if (fact.kind === "constraint" || fact.tags.includes("习惯")) return "习惯";
+      return "其他";
+    };
+    const record = (fact: MemoryFact) => ({ ...fact, category: category(fact), version: fact.id });
+    const batches = () => this.db.prepare(
+      "SELECT id,date,undone_at AS undoneAt FROM mobile_dream_batches ORDER BY date DESC, rowid DESC LIMIT 30",
+    ).all();
+    const detail = (id: string) => {
+      const fact = this.getFact(id);
+      if (!fact) return { status: 404 };
+      return { status: 200, data: { ...record(fact), evidence: this.factEvidence(id) } };
+    };
+    switch (input.action) {
+      case "detail": return detail(input.id ?? "");
+      case "edit": {
+        const { id, version, requestId } = input;
+        const text = input.text?.trim();
+        if (!id || !requestId || !text || text.length > 8000) return { status: 400 };
+        const now = new Date().toISOString();
+        const result = tx(this.db, () => {
+          const prior = this.db.prepare("SELECT fact_id, original_id, text FROM mobile_memory_requests WHERE id=?")
+            .get(requestId) as { fact_id: string; original_id: string; text: string } | undefined;
+          if (prior) return prior.original_id === id && prior.text === text ? detail(prior.fact_id) : { status: 409 };
+          const old = this.getFact(id);
+          if (!old) return { status: 404 };
+          if (id !== version || old.invalidAt !== null || old.archivedAt != null) return { status: 409 };
+          const next = `fact_${randomUUID()}`;
+          this.insertFactRowTx({
+            id: next, text, validAt: now, createdAt: now, invalidAt: null,
+            provenance: { source: "mobile", trust: "user", ref: id },
+            inferred: 0, supersedes: [id], runId: null, kind: old.kind ?? "fact",
+            expiresAt: old.expiresAt ?? null, archivedAt: null, entities: old.entities, tags: old.tags,
+            subject: old.subject, aspect: old.aspect, saidAt: now, sourceIds: old.sourceIds,
+          });
+          this.db.prepare("INSERT INTO fact_evidence SELECT ?,ref,quote,at FROM fact_evidence WHERE fact_id=?").run(next, id);
+          this.db.prepare("INSERT INTO mobile_memory_requests VALUES (?,?,?,?)").run(requestId, next, id, text);
+          return detail(next);
+        });
+        if (result.status === 200) this.rebuildDailyEntitySnapshot();
+        return result;
+      }
+      case "undo": return { status: this.undoMobileDream(input.id ?? "") };
+      case "export": {
+        const rows = this.db.prepare("SELECT * FROM facts ORDER BY rid").all() as unknown as FactRow[];
+        return { status: 200, data: { facts: this.hydrateMany(rows).map(fact => ({
+          ...record(fact), evidence: this.factEvidence(fact.id),
+        })), batches: batches() } };
+      }
+      case "summary":
+      case "list": {
+        const facts = this.listActiveFacts().reverse();
+        if (input.action === "summary") {
+          const counts: Record<string, number> = {};
+          for (const fact of facts) counts[category(fact)] = (counts[category(fact)] ?? 0) + 1;
+          return { status: 200, data: { count: facts.length, categories: counts, batches: batches() } };
+        }
+        const query = input.query?.trim().toLocaleLowerCase();
+        const filtered = facts.filter(fact =>
+          (!input.category || category(fact) === input.category) &&
+          (!query || fact.text.toLocaleLowerCase().includes(query) ||
+            fact.entities.some(entity => entity.toLocaleLowerCase().includes(query))));
+        const offset = Math.max(0, input.offset ?? 0);
+        return { status: 200, data: { items: filtered.slice(offset, offset + 25).map(record),
+          next: filtered.length > offset + 25 ? offset + 25 : null } };
+      }
+      default: return { status: 400 };
+    }
+  }
+
+  private saveMobileDream(id: string, date: string, added: string[], closed: string[]) {
+    if (added.length === 0 && closed.length === 0) return;
+    const ids = [...new Set([...added, ...closed])];
+    const read = this.db.prepare("SELECT invalid_at,invalidated_by,invalid_reason FROM facts WHERE id=?");
+    const changes = ids.map(fact => ({ id: fact, added: added.includes(fact), after: read.get(fact) }));
+    this.db.prepare("INSERT INTO mobile_dream_batches (id,date,changes) VALUES (?,?,?)")
+      .run(id, date, JSON.stringify(changes));
+  }
+
+  private undoMobileDream(id: string): number {
+    const status = tx(this.db, () => {
+      const batch = this.db.prepare("SELECT changes,undone_at FROM mobile_dream_batches WHERE id=?")
+        .get(id) as { undone_at: string | null; changes: string } | undefined;
+      if (!batch) return 404;
+      if (batch.undone_at) return 200;
+      const changes = JSON.parse(batch.changes) as { id: string; added: boolean; after: unknown }[];
+      const read = this.db.prepare("SELECT invalid_at,invalidated_by,invalid_reason FROM facts WHERE id=?");
+      for (const change of changes) {
+        if (JSON.stringify(read.get(change.id)) !== JSON.stringify(change.after)) return 409;
+      }
+      const now = new Date().toISOString();
+      const update = this.db.prepare("UPDATE facts SET invalid_at=?,invalidated_by=NULL,invalid_reason=? WHERE id=?");
+      for (const change of changes) {
+        update.run(change.added ? now : null, change.added ? "dream-batch-undone" : null, change.id);
+        this.deleteCachedEmb(change.id);
+      }
+      this.db.prepare("UPDATE mobile_dream_batches SET undone_at=? WHERE id=?").run(now, id);
+      return 200;
+    });
+    if (status === 200) this.rebuildDailyEntitySnapshot();
+    return status;
+  }
+
   listNegatives(): { id: string; text: string; source: string; createdAt: string }[] {
     return this.db.prepare("SELECT id,text,source,created_at AS createdAt FROM negatives ORDER BY created_at DESC")
       .all() as ReturnType<PaMemory["listNegatives"]>;
@@ -432,6 +540,7 @@ export class PaMemory {
     checkpoint: string, timeZone: string): void {
     const at = now.toISOString();
     tx(this.db, () => {
+      const added: string[] = [], closed: string[] = [];
       const insertEvidence = this.db.prepare("INSERT OR IGNORE INTO fact_evidence(fact_id,ref,quote,at) VALUES(?,?,?,?)");
       for (const p of proposals) {
         for (const prior of p.targets) {
@@ -441,6 +550,7 @@ export class PaMemory {
         if (p.op === "invalidate") {
           this.db.prepare("UPDATE facts SET invalid_at=?, invalid_reason=? WHERE id=?").run(at, p.text, p.id);
           this.deleteCachedEmb(p.id);
+          closed.push(p.id);
         } else {
           const prior = p.targets[0];
           const { entities, tags } = normalizeEntityTagSplit(p.entities ?? prior?.entities ?? [], p.tags ?? prior?.tags ?? []);
@@ -452,10 +562,13 @@ export class PaMemory {
             entities, tags, subject: p.subject ?? prior?.subject, aspect: p.aspect ?? prior?.aspect,
             saidAt: p.saidAt, sourceIds: p.evidence.map(e => e.ref),
           });
+          added.push(p.id);
+          closed.push(...p.targets.map(fact => fact.id));
         }
         for (const e of p.evidence) insertEvidence.run(p.id, e.ref, e.quote, e.at);
       }
       this.saveDreamNote(note);
+      this.saveMobileDream(`tool:${note.date}`, note.date, added, closed);
       this.db.prepare("INSERT OR REPLACE INTO meta_snapshots(key,value,updated_at) VALUES('tool_dream_checkpoint',?,?)").run(checkpoint, at);
       // Retain notes for current-day and unread log records.
       this.clearDreamStaging(before, timeZone);
@@ -1913,7 +2026,7 @@ export class PaMemory {
             TRUST_RANK[item.trust] > TRUST_RANK[maxSessionTrust] ? maxSessionTrust : item.trust;
           const allowedSupersedes: string[] = [];
           for (const oldId of item.supersedes) {
-            const oldFact = relatedById.get(oldId) ?? this.getFact(oldId);
+            const oldFact = this.getFact(oldId);
             if (!oldFact || oldFact.invalidAt !== null) continue;
             // Trust security guard: external provenance can NEVER supersede user/system facts
             if (TRUST_RANK[effTrust] < TRUST_RANK[oldFact.provenance.trust]) continue;
@@ -1977,6 +2090,7 @@ export class PaMemory {
         this.db
           .prepare("UPDATE dreaming_runs SET status = 'done', finished_at = ?, new_facts = ? WHERE id = ?")
           .run(new Date().toISOString(), newIds.length, runId);
+        this.saveMobileDream(runId, localDate(now, opts.timeZone), newIds, invalidated);
       });
 
       if (this.embedder) {

@@ -148,6 +148,7 @@ export function apply(ctx: Context, config: Config): void {
     openaiApiKey: process.env.PA_CHAT_API_KEY || process.env.OPENAI_API_KEY,
   });
   const mem = new PaMemory({ dbPath: config.dbPath, embedder, reranker, planner, maxStaticEntities: config.maxStaticEntities });
+  ctx.provide("paMobileMemory", (input: Parameters<PaMemory["mobileMemory"]>[0]) => mem.mobileMemory(input));
   const night = config.dayLogDir ? createNightlyDream({
     memory: mem, dayLogDir: config.dayLogDir, retention: config.dayLog ?? DEFAULT_DAY_LOG,
     timeZone: process.env.TZ || DEFAULT_TIME_ZONE, llm: chat, timeoutMs: config.dreamTimeoutMs ?? 1_800_000,

@@ -157,6 +157,14 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
   for (const c of ["subject", "aspect", "fact_key", "said_at", "source_ids"]) if (!cols.has(c)) db.exec(`ALTER TABLE facts ADD COLUMN ${c} TEXT`);
   db.exec("CREATE INDEX IF NOT EXISTS facts_active ON facts(invalid_at, archived_at, created_at)");
   db.exec("CREATE INDEX IF NOT EXISTS facts_key ON facts(fact_key, invalid_at)");
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS mobile_memory_requests (
+      id TEXT PRIMARY KEY, fact_id TEXT NOT NULL, original_id TEXT NOT NULL, text TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS mobile_dream_batches (
+      id TEXT PRIMARY KEY, date TEXT NOT NULL, changes TEXT NOT NULL, undone_at TEXT
+    );
+  `);
 
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   return db;
