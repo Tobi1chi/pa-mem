@@ -13,11 +13,12 @@
         dreamTimeoutMs: !!js Number(process.env.PA_DREAM_TIMEOUT_MS ?? 1800000)
         maxStaticEntities: !!js Number(process.env.PA_MAX_STATIC_ENTITIES ?? 400)
         limit: 5
+        userTokens: !!js Number(process.env.PA_L2_USER_TOKENS ?? 8192)
+        selfTokens: !!js Number(process.env.PA_L2_SELF_TOKENS ?? 8192)
         autoRecall: !!js process.env.PA_AUTO_RECALL !== '0'
+        parallelRecall: !!js process.env.PA_PARALLEL_RECALL !== '0'
         guide: !!js process.env.PA_GUIDE !== '0'
         persona: !!js process.env.PA_PERSONA === '1'
-        feedback: !!js process.env.PA_FEEDBACK !== '0'
-        staging: !!js process.env.PA_STAGING !== '0'
         mainSessionId: !!js process.env.PA_MAIN_SESSION ?? 'pa-main'
         bailianBaseUrl: !!js process.env.PA_BAILIAN_BASE
         embedUrl: !!js process.env.PA_EMBED_URL
@@ -25,6 +26,3 @@
         embedInstruct: !!js process.env.PA_EMBED_INSTRUCT
         rerankUrl: !!js process.env.PA_RERANK_URL
         rerankModel: !!js process.env.PA_RERANK_MODEL
-        chatProvider: !!js process.env.PA_CHAT_PROVIDER ?? 'bailian'
-        chatModel: !!js process.env.PA_CHAT_MODEL
-        chatUrl: !!js process.env.PA_CHAT_URL

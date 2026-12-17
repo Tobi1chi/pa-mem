@@ -85,7 +85,7 @@ test("only complete lines advance the byte cursor, and failure leaves it unchang
   const dir = tmp.path;
   const write = createDayLogWriter(dir, DEFAULT_TIME_ZONE, retainAll);
   write(user(1, "first", "石榴茶罐放在窗台"));
-  const path = join(dir, jsonl(dir)[0]!);
+  const path = join(dir, jsonl(dir)[0]);
   const firstSize = statSync(path).size;
   const raw = JSON.stringify(user(2, "second", "我的自行车是蓝色"));
   appendFileSync(path, raw.slice(0, -5));
@@ -97,7 +97,7 @@ test("only complete lines advance the byte cursor, and failure leaves it unchang
     return { status: "done" };
   })).entries, 1);
   const checkpoint = snapshot(dir);
-  assert.equal(JSON.parse(checkpoint)[jsonl(dir)[0]!].offset, firstSize);
+  assert.equal(JSON.parse(checkpoint)[jsonl(dir)[0]].offset, firstSize);
   assert.equal((await run(dir, async () => assert.fail("the unfinished line is not a batch"))).entries, 0);
   appendFileSync(path, raw.slice(-5) + "\n");
   for (const status of ["failed", "empty"]) {
@@ -109,7 +109,7 @@ test("only complete lines advance the byte cursor, and failure leaves it unchang
     });
     if (status === "failed") assert.equal(snapshot(dir), checkpoint);
   }
-  assert.equal(JSON.parse(snapshot(dir))[jsonl(dir)[0]!].offset, statSync(path).size);
+  assert.equal(JSON.parse(snapshot(dir))[jsonl(dir)[0]].offset, statSync(path).size);
   assert.equal((await run(dir, async () => assert.fail("already processed"))).entries, 0);
   assert.equal(calls, 3);
 });
@@ -145,7 +145,7 @@ test("earlier context keeps the last ten spoken messages across dates and matche
 test("a restarted writer appends after the last complete record", async () => {
   using tmp = mkdtempDisposableSync(join(tmpdir(), "pa-mem-day-log-"));
   createDayLogWriter(tmp.path, DEFAULT_TIME_ZONE, retainAll)(user(1, "first", "第一条完整消息"));
-  const path = join(tmp.path, jsonl(tmp.path)[0]!);
+  const path = join(tmp.path, jsonl(tmp.path)[0]);
   appendFileSync(path, '{"type":"user/message","id":"partial');
   createDayLogWriter(tmp.path, DEFAULT_TIME_ZONE, retainAll)(user(2, "second", "重启后的消息"));
   await run(tmp.path, async entries => {
@@ -188,10 +188,10 @@ test("size retention removes oldest first and warns only when discarding unproce
   pruneDayLog(dir, "2026-11-30", { keepDays: 3, maxMB: 0 });
   assert.deepEqual(jsonl(dir), [old, latest], "age retention keeps unread records");
   const warn = t.mock.method(console, "warn", () => {});
-  pruneDayLog(dir, "2026-11-30", { keepDays: 0, maxMB: statSync(join(dir, latest!)).size / (1024 ** 2) });
+  pruneDayLog(dir, "2026-11-30", { keepDays: 0, maxMB: statSync(join(dir, latest)).size / (1024 ** 2) });
   assert.deepEqual(jsonl(dir), [latest]);
   assert.equal(warn.mock.callCount(), 1);
-  assert.match(String(warn.mock.calls[0]!.arguments[0]), /2026-11-25\.jsonl/);
+  assert.match(String(warn.mock.calls[0].arguments[0]), /2026-11-25\.jsonl/);
   assert.ok(existsSync(join(dir, ".dreamed.json")));
 });
 

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 /**
  * HTTP clients behind pa-mem's ports: Aliyun Bailian (DashScope) embedding / rerank / chat, and OpenAI chat.
  * The embedder and chat clients speak the OpenAI-compatible wire format, so they also work with local servers
@@ -48,18 +49,19 @@ async function fetchJsonWithRetry(url: string, init: RequestInit, label: string,
         const delayMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
           ? Math.min(retryAfterSec * 1000, 8000) + jitter
           : baseDelayMs * 2 ** attempt + jitter;
-        await new Promise((r) => setTimeout(r, delayMs));
+        await delay(delayMs, undefined, { signal: init.signal ?? undefined });
         continue;
       }
       throw new Error(`${label} HTTP ${res.status}: ${body.slice(0, 300)}`);
     } catch (err) {
+      init.signal?.throwIfAborted();
       lastErr = err;
       const isTimeoutOrNet =
         err instanceof Error &&
         (err.name === "TimeoutError" || err.name === "AbortError" || err.name === "TypeError");
       if (isTimeoutOrNet && attempt < maxRetries) {
         const jitter = Math.floor(Math.random() * 150);
-        await new Promise((r) => setTimeout(r, baseDelayMs * 2 ** attempt + jitter));
+        await delay(baseDelayMs * 2 ** attempt + jitter, undefined, { signal: init.signal ?? undefined });
         continue;
       }
       throw err;
@@ -87,7 +89,8 @@ export function createBailianEmbedder(opts: BailianEmbedderOptions): EmbedderPor
 
   const embedder: EmbedderPort = {
     model,
-    async embed(texts: string[]): Promise<Float32Array[]> {
+    supportsInstruct: true, queryInstruct: opts.queryInstruct,
+    async embed(texts: string[], signal?: AbortSignal): Promise<Float32Array[]> {
       if (texts.length === 0) return [];
       const out: Float32Array[] = [];
       for (let i = 0; i < texts.length; i += batchSize) {
@@ -95,7 +98,7 @@ export function createBailianEmbedder(opts: BailianEmbedderOptions): EmbedderPor
         const json = (await fetchJsonWithRetry(
           endpoint,
           {
-            method: "POST",
+            method: "POST", signal,
             headers: {
               "Content-Type": "application/json",
               Authorization: `Bearer ${opts.apiKey}`,
@@ -117,8 +120,7 @@ export function createBailianEmbedder(opts: BailianEmbedderOptions): EmbedderPor
       return out;
     },
   };
-  const instruct = opts.queryInstruct;
-  if (instruct) embedder.embedQuery = (texts) => embedder.embed(texts.map((t) => instruct + t));
+  embedder.embedQuery = (texts, instruct = opts.queryInstruct ?? "", signal) => embedder.embed(texts.map(t => instruct + t), signal);
   return embedder;
 }
 
@@ -136,12 +138,12 @@ export function createBailianReranker(opts: BailianRerankerOptions): RerankerPor
 
   return {
     model,
-    async rerank(query: string, documents: string[], topN?: number): Promise<RerankItem[]> {
+    async rerank(query: string, documents: string[], topN?: number, signal?: AbortSignal): Promise<RerankItem[]> {
       if (documents.length === 0) return [];
       const json = (await fetchJsonWithRetry(
         endpoint,
         {
-          method: "POST",
+          method: "POST", signal,
           headers: {
             "Content-Type": "application/json",
             Authorization: `Bearer ${opts.apiKey}`,

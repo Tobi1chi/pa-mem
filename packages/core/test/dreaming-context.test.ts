@@ -52,7 +52,7 @@ test("earlier context is unnumbered and a short current confirmation can authori
     const result = await mem.runDreaming([current], chat, opts.now, { ...opts, earlierContext: [prior] });
     assert.equal(result.status, "done");
     assert.equal(inputs.length, 1);
-    const sent = payload(inputs[0]!);
+    const sent = payload(inputs[0]);
     assert.equal(sent.earlier_context[0].text, prior.text);
     assert.equal(sent.earlier_context[0].id, undefined);
     assert.deepEqual(sent.conversation.map((e: SessionEntry) => [e.id, e.text]), [["m1", "改吧，可以"]]);

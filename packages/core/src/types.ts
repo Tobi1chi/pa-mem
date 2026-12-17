@@ -68,6 +68,9 @@ export interface MemoryFeedbackResult {
 }
 
 export interface NewFactInput {
+  subject?: string;
+  aspect?: string;
+  sourceIds?: string[];
   id?: string;
   text: string;
   validAt?: string;
@@ -92,13 +95,22 @@ export interface DreamFollowup {
 }
 
 export interface DreamNote {
+  versions?: import("./layers.ts").Versions;
   date: string;
   added: { factId: string; text: string }[];
   changed: { factId: string; before: string; after: string }[];
   invalidated: { factId: string; text: string; why: string }[];
   questions: { text: string; about: string[] }[];
   followups?: DreamFollowup[];
+  reflection?: string;
   unfinished?: { date: string; from: number; chars?: number }[];
+}
+
+export interface JournalEntry {
+  id: number;
+  timestamp: string;
+  content: string;
+  refs: string[];
 }
 
 export interface FactEvidence {
@@ -219,9 +231,11 @@ export interface QueryPlannerPort {
 
 export interface EmbedderPort {
   readonly model: string;
-  embed(texts: string[]): Promise<Float32Array[]>;
+  readonly supportsInstruct?: boolean;
+  readonly queryInstruct?: string;
+  embed(texts: string[], signal?: AbortSignal): Promise<Float32Array[]>;
   /** Optional query-side embedding (e.g. Qwen3-Embedding's "Instruct: …\nQuery: …" prefix); falls back to embed(). */
-  embedQuery?(texts: string[]): Promise<Float32Array[]>;
+  embedQuery?(texts: string[], instruct?: string, signal?: AbortSignal): Promise<Float32Array[]>;
 }
 
 export interface RerankItem {
@@ -231,7 +245,7 @@ export interface RerankItem {
 
 export interface RerankerPort {
   readonly model: string;
-  rerank(query: string, documents: string[], topN?: number): Promise<RerankItem[]>;
+  rerank(query: string, documents: string[], topN?: number, signal?: AbortSignal): Promise<RerankItem[]>;
 }
 
 export interface LlmPort {

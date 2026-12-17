@@ -7,3 +7,6 @@ export * from "./rerank-profile.ts";
 export * from "./planner.ts";
 export * from "./memory.ts";
 export * from "./tools.ts";
+
+export { memoryHelp } from "./query.ts";
+export * from "./layers.ts";

@@ -118,7 +118,7 @@ describe("pa-memory core unit tests", () => {
       assert.equal(parsed.length, tc.expectedCorrections.length, `${cid} parsed count mismatch: ${JSON.stringify(parsed)}`);
       for (let i = 0; i < tc.expectedCorrections.length; i++) {
         const exp = tc.expectedCorrections[i];
-        const act = parsed[i]!;
+        const act = parsed[i];
         assert.equal(act.factId, exp.factId, `${cid} factId`);
         assert.equal(act.action, exp.action, `${cid} action`);
         if (exp.contains) {
@@ -164,7 +164,7 @@ describe("pa-memory core unit tests", () => {
       { id: "2", ts: "t", role: "user", source: "user", text: "正常对话" },
     ]);
     assert.equal(filtered.length, 1);
-    assert.equal(filtered[0]!.text, "正常对话");
+    assert.equal(filtered[0].text, "正常对话");
     mem.close();
   });
 
@@ -261,7 +261,7 @@ describe("pa-memory core unit tests", () => {
       const tc = dataset.cases.find((c: { id: string }) => c.id === chk.cid);
       const parsed = mem.parseCorrection(tc.userReply, tc.digest as MorningMemoryDigest);
       assert.equal(parsed.length, 1, `${chk.cid} parsed`);
-      const created = await mem.applyCorrection(parsed[0]!);
+      const created = await mem.applyCorrection(parsed[0]);
       assert.ok(created, `${chk.cid} created fact`);
       for (const kw of [...chk.preserve, ...chk.expect]) {
         assert.ok(created.text.includes(kw), `${chk.cid} expected "${kw}" in "${created.text}"`);
@@ -417,8 +417,8 @@ describe("pa-memory core unit tests", () => {
 
     await mem.recallWithPlan("冰岛极光带了啥装备");
     assert.ok(seenCtx);
-    assert.ok(!seenCtx!.entityIndex!.includes("冰岛极光"), "tail entity must stay out of capped static directory");
-    assert.ok(seenCtx!.tailEntityHints?.includes("冰岛极光"), "tail entity must appear in dynamic user hints");
+    assert.ok(!(seenCtx.entityIndex ?? assert.fail("Expected seenCtx")).includes("冰岛极光"), "tail entity must stay out of capped static directory");
+    assert.ok(seenCtx.tailEntityHints?.includes("冰岛极光"), "tail entity must appear in dynamic user hints");
     mem.close();
   });
 
@@ -459,7 +459,7 @@ describe("pa-memory core unit tests", () => {
     const crossHits = await mem.recall("周四评审到底改几点了", { sessionId: "sess_afternoon" });
     assert.ok(seenTodayText?.includes("周五下午3点"));
     assert.equal(crossHits.length, 1);
-    assert.deepEqual(crossHits[0]!.via, ["staging"]);
+    assert.deepEqual(crossHits[0].via, ["staging"]);
 
     // Same-session deduplicates staging note
     const sameHits = await mem.recall("周四评审到底改几点了", { sessionId: "sess_morning" });
@@ -1019,10 +1019,10 @@ describe("pa-memory core unit tests", () => {
     const noRaw = await deepTool.execute({ query: "登山包", includeRaw: false });
     assert.ok(!noRaw.includes("相关原始对话记录"), "includeRaw: false must omit raw utterances");
 
-    // Do-not-record negative must block matching raw utterance from surfacing
-    await mem.applyFeedback({ action: "invalidate", doNotRecord: true, text: "背负系统磨肩膀" });
+    // Administrative removal addresses exactly the archived source ID.
+    mem.forget("L0/raw_1");
     const afterNeg = await deepTool.execute({ query: "登山包为什么换的" });
-    assert.ok(!afterNeg.includes("背负系统磨肩膀"), "negatives must filter out blocked raw utterances");
+    assert.ok(!afterNeg.includes("背负系统磨肩膀"), "removed sources must stay out of raw search");
     mem.close();
   });
 });

@@ -52,8 +52,8 @@ export function calibrateReranker(port: RerankerPort, profile: Pick<RerankProfil
   if (profile.a === 1 && profile.b === 0) return port;
   return {
     model: port.model,
-    async rerank(query: string, documents: string[], topN?: number): Promise<RerankItem[]> {
-      const items = await port.rerank(query, documents, topN);
+    async rerank(query: string, documents: string[], topN?: number, signal?: AbortSignal): Promise<RerankItem[]> {
+      const items = await port.rerank(query, documents, topN, signal);
       return items.map((it) => ({ index: it.index, score: mapRerankScore(it.score, profile) }));
     },
   };

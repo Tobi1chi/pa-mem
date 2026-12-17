@@ -103,7 +103,7 @@ describe("eval leak guard", () => {
   });
 
   it("src contains no dataset entities or copied phrases", { skip: !process.env.PA_MEM_BENCH }, () => {
-    const dir = join(process.env.PA_MEM_BENCH!, "datasets");
+    const dir = join((process.env.PA_MEM_BENCH ?? assert.fail("Expected process.env.PA_MEM_BENCH")), "datasets");
     const files = readdirSync(dir).filter(file => file.endsWith(".json") && !file.includes("report") && !file.startsWith("."));
     assert.ok(files.length, "No JSON datasets");
     assertClean(files.flatMap(dataset => verifyDataset(dataset, () => readFileSync(join(dir, dataset), "utf8"))));

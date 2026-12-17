@@ -70,7 +70,7 @@ export function buildGrams(query: string): QueryGrams {
   for (const token of tokens) {
     for (const run of splitRuns(token)) {
       const chars = [...run];
-      if (HAN.test(chars[0]!)) {
+      if (HAN.test(chars[0])) {
         if (chars.length >= 3) {
           for (let i = 0; i + 3 <= chars.length; i++) {
             const tg = chars.slice(i, i + 3).join("");
@@ -81,7 +81,7 @@ export function buildGrams(query: string): QueryGrams {
           for (let i = 0; i + 2 <= chars.length; i++) {
             const bg = chars.slice(i, i + 2).join("");
             if (STOP_BIGRAMS.has(bg)) continue;
-            if (chars.length > 2 && (STOP_CHARS.has(chars[i]!) || STOP_CHARS.has(chars[i + 1]!))) continue;
+            if (chars.length > 2 && (STOP_CHARS.has(chars[i]) || STOP_CHARS.has(chars[i + 1]))) continue;
             like.add(bg);
           }
         } else if (tokens.length === 1 && !STOP_CHARS.has(run)) {
@@ -131,8 +131,8 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   let na = 0;
   let nb = 0;
   for (let i = 0; i < a.length; i++) {
-    const x = a[i]!;
-    const y = b[i]!;
+    const x = a[i];
+    const y = b[i];
     dot += x * y;
     na += x * x;
     nb += y * y;

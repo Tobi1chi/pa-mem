@@ -25,10 +25,10 @@ test("the local embedding and rerank stack uses compatible endpoints without a B
   assert.deepEqual(await stack.reranker.rerank("query", ["text"], 1), [{ index: 0, score: 0.8 }]);
   await stack.chat.complete({ system: "system", user: "user" });
   assert.deepEqual(sent.map(s => s.url), [local.embedUrl, local.rerankUrl, local.openaiChatUrl]);
-  assert.equal(sent[1]!.body.model, "qwen3-reranker:4b-q8_0");
-  assert.equal(sent[1]!.body.query, "query");
-  assert.deepEqual(sent[1]!.body.documents, ["text"]);
-  assert.equal(sent[1]!.body.top_n, 1);
+  assert.equal(sent[1].body.model, "qwen3-reranker:4b-q8_0");
+  assert.equal(sent[1].body.query, "query");
+  assert.deepEqual(sent[1].body.documents, ["text"]);
+  assert.equal(sent[1].body.top_n, 1);
   assert.equal(createMemoryStack({ ...local, rerankModel: "custom" }).reranker.model, "custom");
 });
 

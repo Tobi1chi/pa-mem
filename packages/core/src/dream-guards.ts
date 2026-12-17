@@ -20,8 +20,8 @@ export function contentGrams(text: string): Set<string> {
   const out = new Set<string>();
   for (const run of lower.replace(FILLER, " ").match(HAN_RUN) ?? []) {
     const chars = [...run];
-    if (chars.length === 1) out.add(chars[0]!);
-    for (let i = 0; i + 1 < chars.length; i++) out.add(chars[i]! + chars[i + 1]!);
+    if (chars.length === 1) out.add(chars[0]);
+    for (let i = 0; i + 1 < chars.length; i++) out.add(chars[i] + chars[i + 1]);
   }
   for (const w of lower.match(WORD_RUN) ?? []) out.add(w);
   return out;

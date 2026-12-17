@@ -78,16 +78,18 @@ export function createDreamingStack(o: MemoryStackOptions): Pick<MemoryStack, "e
   return { embedder: createEmbedder(o), chat: createChat(chatOptions(o), { timeoutMs: 180_000 }) };
 }
 
-export function createMemoryStack(o: MemoryStackOptions): MemoryStack {
-  const embedder = createEmbedder(o);
+export function createMemoryStack(o: MemoryStackOptions): MemoryStack;
+export function createMemoryStack(o: MemoryStackOptions, optional: true): Pick<MemoryStack, "chat" | "planner"> & Partial<MemoryStack>;
+export function createMemoryStack(o: MemoryStackOptions, optional = false) {
+  const { embedder, reranker } = retrievalStack(o,optional);
+  const options = chatOptions(o);
+  return { embedder,reranker,planner:createBailianQueryPlanner(options),chat:createChat(options) };
+}
+
+export function retrievalStack(o: MemoryStackOptions, optional = true) {
+  const embedder = optional && !o.embedUrl && !o.bailianApiKey ? undefined : createEmbedder(o);
   const reranker = o.rerankUrl
     ? createBailianReranker({ apiKey: "local", model: o.rerankModel ?? "qwen3-reranker:4b-q8_0", endpoint: o.rerankUrl })
-    : createBailianReranker({ apiKey: bailianKey(o, "重排模型"), model: "qwen3-rerank", endpoint: bailianEndpoint(o, "/compatible-api/v1/reranks") });
-  const options = chatOptions(o);
-  return {
-    embedder,
-    reranker,
-    planner: createBailianQueryPlanner(options),
-    chat: createChat(options),
-  };
+    : optional && !o.bailianApiKey ? undefined : createBailianReranker({ apiKey: bailianKey(o, "重排模型"), model: "qwen3-rerank", endpoint: bailianEndpoint(o, "/compatible-api/v1/reranks") });
+  return {embedder,reranker};
 }

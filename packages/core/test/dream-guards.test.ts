@@ -48,7 +48,7 @@ describe("Dreaming guards", () => {
     const b = { text: "我下周三要去北京出差", supersedes: ["x"] };
     const out = dedupeBatch([a, b]);
     assert.equal(out.length, 1);
-    assert.deepEqual(out[0]!.supersedes, ["x"]);
+    assert.deepEqual(out[0].supersedes, ["x"]);
     assert.equal(dedupeBatch([{ text: "我不吃香菜", supersedes: [] }, { text: "我老婆不吃香菜", supersedes: [] }]).length, 2);
     assert.equal(dedupeBatch([{ text: "我周三上瑜伽课", supersedes: [] }, { text: "我周五上瑜伽课", supersedes: [] }]).length, 2);
     const kidA = { text: "小米每周六在少年宫上舞蹈课", supersedes: [] as string[], entities: ["小米", "少年宫"] };
@@ -103,7 +103,8 @@ describe("staging and Dreaming prompt", () => {
   it("keeps the end of a long message and drops small talk", () => {
     const filler = "今天在单位开了一整天的会，中午食堂排队排了好久，下午还要改报表，".repeat(6);
     const long = filler + "对了，我的牙医复诊改到下周六上午十点了。";
-    const note = sanitizeStagingText(long)!;
+    const note = sanitizeStagingText(long);
+    assert.ok(note != null);
     assert.ok([...note].length <= 200);
     assert.ok(note.includes("牙医复诊改到下周六上午十点"), note);
     assert.ok(note.startsWith("今天在单位开了"));
@@ -191,7 +192,8 @@ describe("runDreaming with guards", () => {
       { timeZone: "Asia/Shanghai" },
     );
     assert.equal(r1.newFacts.length, 2);
-    const rehearsal = r1.newFacts.find((f) => f.aspect === "排练时间")!;
+    const rehearsal = r1.newFacts.find((f) => f.aspect === "排练时间");
+    assert.ok(rehearsal != null);
     assert.equal(rehearsal.saidAt, "2026-03-01T02:00:00Z");
     assert.deepEqual(rehearsal.sourceIds, ["a"]);
     assert.ok(rehearsal.entities.includes("爱好"), "category becomes an entity");
@@ -216,16 +218,16 @@ describe("runDreaming with guards", () => {
       { timeZone: "Asia/Shanghai" },
     );
     assert.equal(day2.calls, 2);
-    assert.match(prompts[0]!, /我｜排练时间/, "Stage 1 sees known keys");
-    assert.match(prompts[1]!, /"key": "我｜排练时间"/, "Stage 2 sees the same-key fact with its key");
+    assert.match(prompts[0], /我｜排练时间/, "Stage 1 sees known keys");
+    assert.match(prompts[1], /"key": "我｜排练时间"/, "Stage 2 sees the same-key fact with its key");
     assert.deepEqual(r2.invalidatedFactIds, [rehearsal.id]);
-    assert.equal(r2.newFacts[0]!.aspect, "排练时间");
-    assert.equal(r2.newFacts[0]!.saidAt, "2026-03-02T11:00:00Z");
-    const now = r2.newFacts[0]!;
+    assert.equal(r2.newFacts[0].aspect, "排练时间");
+    assert.equal(r2.newFacts[0].saidAt, "2026-03-02T11:00:00Z");
+    const now = r2.newFacts[0];
     const prev = mem.previousVersions([now.id]);
     assert.deepEqual(prev.get(now.id)?.map((f) => f.id), [rehearsal.id]);
     const block = formatRecallBlock([now], prev);
-    assert.match(block, /合唱团排练改到每周六下午\n    · 此前（说于 2026-03-01 \d\d:00 周日，已被上条取代）：我每周四晚上去合唱团排练/);
+    assert.match(block, /合唱团排练改到每周六下午\n {4}· 此前（说于 2026-03-01 \d\d:00 周日，已被上条取代）：我每周四晚上去合唱团排练/);
     mem.close();
   });
 });

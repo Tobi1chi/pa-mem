@@ -33,11 +33,13 @@ type Fixture = ReturnType<typeof fixture>;
 
 function session(f: Fixture, run: DreamAgentRun, id: string) {
   run.bind(id);
-  const state = f.runner.session(id)!;
+  const state = f.runner.session(id);
+  assert.ok(state != null);
   let n = 0;
   return {
     async call(name: string, args: Record<string, unknown> = {}, returned = true) {
-      const tool = state.tools.find(t => t.name === name)!;
+      const tool = state.tools.find(t => t.name === name);
+      assert.ok(tool != null);
       const callId = String(++n);
       state.observe({ type: "tool/call", data: { name, callId } } as unknown as SessionEvent);
       const text = await tool.execute(args);
@@ -84,7 +86,7 @@ test("only returned pages advance on dream_finish and unfinished dates resume th
   } finally { await f.runner.close(); f.memory.close(); }
 });
 
-test("the existing pipeline retries all unread logs after a failed session and discards proposed writes", async () => {
+test("failed session keeps both unread dates for the next run without a second pipeline", async () => {
   using work = mkdtempDisposableSync(join(tmpdir(), "pa-dream-fallback-"));
   const f = fixture(work.path);
   try {
@@ -97,16 +99,22 @@ test("the existing pipeline retries all unread logs after a failed session and d
       await s.call("dream_finish");
       s.end("error");
     });
-    assert.equal(outcome.status, "done");
-    assert.equal(f.prompts.length, 1);
-    assert.match(f.prompts[0], /2026-11-30/);
-    assert.match(f.prompts[0], /2026-12-01/);
+    assert.equal(outcome.status, "failed");
+    assert.equal(f.prompts.length, 0);
+    assert.equal(existsSync(join(work.path, file)), false);
+    await f.runner.run(date,async run => {
+      const retry = session(f,run,"retry");
+      for (const day of days) assert.match(await retry.call("daylog_overview",{date:day}),new RegExp(day));
+      await retry.call("dream_note");
+      await retry.call("dream_finish");
+      retry.end();
+    });
     assert.deepEqual(f.memory.listActiveFacts(), []);
     assert.ok(existsSync(join(work.path, file)));
   } finally { await f.runner.close(); f.memory.close(); }
 });
 
-test("timeout starts fallback, and a failed fallback leaves the checkpoint untouched", async () => {
+test("timeout leaves checkpoint untouched without a fallback", async () => {
   using work = mkdtempDisposableSync(join(tmpdir(), "pa-dream-timeout-"));
   const f = fixture(work.path, 10, true);
   try {
@@ -120,7 +128,7 @@ test("timeout starts fallback, and a failed fallback leaves the checkpoint untou
       });
     });
     assert.equal(outcome.status, "failed");
-    assert.equal(f.prompts.length, 1);
+    assert.equal(f.prompts.length, 0);
     assert.equal(existsSync(join(work.path, file)), false);
     assert.equal(f.memory.getDreamNote(date), undefined);
   } finally { await f.runner.close(); f.memory.close(); }
@@ -164,4 +172,44 @@ test("quotes from a turn view and a full result count as evidence; PA lines alon
     assert.equal(outcome.status, "done");
     assert.equal(f.memory.listActiveFacts().length, 4);
   } finally { await f.runner.close(); f.memory.close(); }
+});
+
+test("journal progress follows contiguous returned pages across failure, retry and daily cutover", async t => {
+  const work = mkdtempDisposableSync(join(tmpdir(), "pa-journal-"));
+  const f = fixture(work.path);
+  t.after(async () => { await f.runner.close(); f.memory.close(); work.remove(); });
+  const { memory, runner } = f;
+  const write = (i: number) => memory.journalWrite("日记 " + i, [], "Asia/Shanghai");
+  for (let i = 1; i <= 21; i++) await write(i);
+  const night = (day: string, pages: number[], failed = false) => runner.run(day, async run => {
+    assert.ok(run.startFork);
+    run.startFork(42, 100);
+    const s = session(f, run, day);
+    const state = runner.session(day);
+    assert.ok(state);
+    assert.throws(() => state.readJournal(0), RangeError);
+    for (const number of pages) {
+      const result = state.readJournal(number);
+      assert.equal(result.page, number + "/" + (run.journal.after ? 1 : 2));
+      assert.equal(result.entries.length, run.journal.after ? 2 : number === 1 ? 20 : 1);
+      state.record("journal_read", JSON.stringify(result));
+    }
+    if (day === "2026-12-03") await write(22);
+    await s.call("dream_note");
+    await s.call("dream_finish");
+    s.end(failed ? "error" : "completed");
+  });
+  assert.equal((await night(date, [1, 2], true)).status, "failed");
+  assert.equal(memory.layers.cycle().boundary, 0);
+  for (const [day, pages, end] of [
+    [date, [2], 0], ["2026-12-03", [1, 1], 20], ["2026-12-04", [], 20], ["2026-12-05", [1], 22],
+  ] as const) {
+    assert.equal((await night(day, [...pages])).status, "done");
+    const cycle = memory.layers.cycle();
+    assert.equal(cycle.batch, day);
+    assert.equal(cycle.boundary, 42);
+    assert.equal(cycle.journalEnd, end);
+    assert.equal(cycle.versions.user + cycle.versions.self, 0);
+    await runner.run(day, async () => assert.fail("duplicate night"));
+  }
 });

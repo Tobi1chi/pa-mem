@@ -52,8 +52,8 @@ interface Anchor {
 function findAnchors(clause: string): Anchor[] {
   const out: Anchor[] = [];
   const start = clause.match(ANCHOR_START);
-  if (start) for (const n of parseNumList(start[1]!)) out.push({ index: n, pos: 0 });
-  for (const m of clause.matchAll(ANCHOR_DI)) for (const n of parseNumList(m[1]!)) out.push({ index: n, pos: m.index! });
+  if (start) for (const n of parseNumList(start[1])) out.push({ index: n, pos: 0 });
+  for (const m of clause.matchAll(ANCHOR_DI)) for (const n of parseNumList(m[1])) out.push({ index: n, pos: m.index });
   const th = ANCHOR_THIS.exec(clause);
   if (th) out.push({ index: 0, pos: th.index });
   return out;
@@ -88,9 +88,9 @@ export function composeAmendText(oldText: string, part: string, replaceFrom?: st
     let bestIdx = -1;
     let bestScore = 0;
     for (let i = 0; i < clauses.length; i += 2) {
-      const cl = clauses[i]!;
+      const cl = clauses[i];
       if (!cl.trim()) continue;
-      let sc = bigramOverlap(cl, part);
+      const sc = bigramOverlap(cl, part);
       if (sc > bestScore) {
         bestScore = sc;
         bestIdx = i;
@@ -98,9 +98,9 @@ export function composeAmendText(oldText: string, part: string, replaceFrom?: st
     }
     if (bestIdx >= 0 && bestScore >= 1) {
       const updated = [...clauses];
-      const targetClause = updated[bestIdx]!;
+      const targetClause = updated[bestIdx];
       const numUnit = part.match(/^(\d+(?:\.\d+)?)\s*(端口|码|元|块|块钱|号|岁|度|斤|kg)$/iu);
-      if (numUnit && targetClause.includes(numUnit[2]!)) {
+      if (numUnit && targetClause.includes(numUnit[2])) {
         const numPat = new RegExp(`\\d+(?:\\.\\d+)?\\s*(?:${numUnit[2]})?$`, "iu");
         if (numPat.test(targetClause)) {
           updated[bestIdx] = targetClause.replace(numPat, part);
@@ -125,7 +125,7 @@ function splitClausesPreservingNotBut(text: string): string[] {
   for (const s of sentences) {
     const parts = s.split(/[，,]+/).map((p) => p.trim()).filter(Boolean);
     for (let i = 0; i < parts.length; i++) {
-      const cur = parts[i]!;
+      const cur = parts[i];
       const prev = out[out.length - 1];
       if (prev && /不是/.test(prev) && !/(?:^|[^不])是/.test(prev.replace(/.*不是/, "")) && /^(?:而|其实)?是/.test(cur)) {
         out[out.length - 1] = `${prev}，${cur}`;
@@ -174,14 +174,14 @@ export function parseCorrection(text: string, digest: MorningMemoryDigest): Memo
 
     // Case 1: Single clause with explicit single anchor + amend phrase
     if (hasExplicitAnchor && anchors.length === 1 && (nb || am)) {
-      const idx = anchors[0]!;
+      const idx = anchors[0];
       const item = digest.items.find((x) => x.index === idx);
       if (!item) continue;
       let part = "";
       let replaceFrom: string | undefined;
-      if (nb && (!am || nb.index <= am.index) && !/^这样/.test(nb[1]!)) {
-        replaceFrom = cleanPart(nb[1]!);
-        part = cleanPart(nb[2]!);
+      if (nb && (!am || nb.index <= am.index) && !/^这样/.test(nb[1])) {
+        replaceFrom = cleanPart(nb[1]);
+        part = cleanPart(nb[2]);
       } else if (am) {
         const after = cleanPart(c.slice(am.index + am[0].length));
         if (after) part = after;
@@ -214,7 +214,7 @@ export function parseCorrection(text: string, digest: MorningMemoryDigest): Memo
     if (!hasExplicitAnchor && activeAnchors.length > 0) {
       // Ignore pure reason/explanation clauses after an explicit "忘掉/删掉"
       if (activeAnchors.length === 1) {
-        const idx = activeAnchors[0]!;
+        const idx = activeAnchors[0];
         const existing = byIndex.get(idx);
         const item = digest.items.find((x) => x.index === idx);
         if (!item) continue;
@@ -224,9 +224,9 @@ export function parseCorrection(text: string, digest: MorningMemoryDigest): Memo
 
         let part = cleanPart(c);
         let replaceFrom: string | undefined;
-        if (nb && !/^这样/.test(nb[1]!)) {
-          replaceFrom = cleanPart(nb[1]!);
-          part = cleanPart(nb[2]!);
+        if (nb && !/^这样/.test(nb[1])) {
+          replaceFrom = cleanPart(nb[1]);
+          part = cleanPart(nb[2]);
         } else if (am && /^(?:其实是|实际上是|其实|应该是|改成|改为|换成)/.test(c)) {
           part = cleanPart(c.slice(am.index + am[0].length));
         }

@@ -189,7 +189,7 @@ function normalizeKind(x: unknown): FactKind {
 function extractJson(content: string): unknown {
   const trimmed = content.trim();
   const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  const body = fenced ? fenced[1]! : trimmed;
+  const body = fenced ? fenced[1] : trimmed;
   try {
     return JSON.parse(body);
   } catch {
@@ -431,10 +431,10 @@ function cutAtClause(s: string, side: "start" | "end"): string {
   const slack = Math.min(12, Math.floor(chars.length / 4));
   const isBreak = (c: string) => /[，,。！!？?；;、\s]/u.test(c);
   if (side === "end") {
-    for (let i = chars.length - 1; i >= chars.length - slack; i--) if (isBreak(chars[i]!)) return chars.slice(0, i).join("").trim();
+    for (let i = chars.length - 1; i >= chars.length - slack; i--) if (isBreak(chars[i])) return chars.slice(0, i).join("").trim();
     return s.trim();
   }
-  for (let i = 0; i < slack; i++) if (isBreak(chars[i]!)) return chars.slice(i + 1).join("").trim();
+  for (let i = 0; i < slack; i++) if (isBreak(chars[i])) return chars.slice(i + 1).join("").trim();
   return s.trim();
 }
 

@@ -5,7 +5,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { buildGrams, scoreText, type SessionEntry } from "@pa-mem/core";
-import { DEFAULT_REPLY_TOOLS, replyText, toDreamingEntries, type DayLogRecord } from "./daylog-entries.ts";
+import { DEFAULT_REPLY_TOOLS, dialogueRecord, replyText, toDreamingEntries, type DayLogRecord } from "./daylog-entries.ts";
 import { findSnippets, groupTurns, overviewItem, recordText, speakerOf, splitParts, turnLines, turnView, type Positioned } from "./daylog-view.ts";
 
 export const DEFAULT_TIME_ZONE = "Asia/Shanghai";
@@ -92,7 +92,7 @@ export function createDayLogWriter(dir: string, timeZone: string, retention: Day
   const day = dateFormatter(timeZone);
   let lastDate: string | undefined;
   let interruptedAppend = false;
-  return (record: DayLogRecord): void => {
+  return (record: DayLogRecord) => {
     const date = day.format(new Date(record.ts));
     const path = join(dir, `${date}.jsonl`);
     const rollover = date !== lastDate;
@@ -102,6 +102,7 @@ export function createDayLogWriter(dir: string, timeZone: string, retention: Day
       if (existsSync(path)) chmodSync(path, 0o600);
     }
     if ((rollover || interruptedAppend) && existsSync(path)) discardUnfinishedLine(path);
+    const offset = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
     try {
       appendFileSync(path, JSON.stringify(record) + "\n", { mode: 0o600 });
     } catch (error) {
@@ -111,6 +112,7 @@ export function createDayLogWriter(dir: string, timeZone: string, retention: Day
     interruptedAppend = false;
     lastDate = date;
     if (rollover) pruneDayLog(dir, date, retention);
+    return "daylog:" + date + ":" + offset;
   };
 }
 
@@ -138,7 +140,7 @@ function discardUnfinishedLine(path: string): void {
 }
 
 /** Read the opening snapshot of one file. Offsets always point just after a complete LF. */
-function scanFile(path: string, line: (record: DayLogRecord, end: number) => boolean | void,
+function scanFile(path: string, line: ((record: DayLogRecord, end: number) => boolean) | ((record: DayLogRecord, end: number) => void),
   from = 0, through = Infinity): FileProgress | undefined {
   let fd: number;
   try {
@@ -187,7 +189,7 @@ export function searchRecentDialogue(dir: string, queries: string[], timeZone: s
     scanFile(join(dir, name), record => {
       if (record.type === "assistant/message") return; // Only confirmed sends count as PA dialogue here.
       if (record.type === "tool/call" && !DEFAULT_REPLY_TOOLS.includes(record.name)) return;
-      records.push(record.type === "tool/result" ? { ...record, content: [] } : record);
+      records.push(dialogueRecord(record));
     });
   }
   const scored = toDreamingEntries(records).reverse().map(({ entry }) => entry)
@@ -196,8 +198,8 @@ export function searchRecentDialogue(dir: string, queries: string[], timeZone: s
       const lower = entry.text.toLowerCase();
       let best = 0;
       for (let i = 0; i < terms.length; i++) {
-        let sc = scoreText(entry.text, gramsList[i]!);
-        if (lower.includes(terms[i]!)) sc += 6;
+        let sc = scoreText(entry.text, gramsList[i]);
+        if (lower.includes(terms[i])) sc += 6;
         if (sc > best) best = sc;
       }
       return { entry, score: best };
@@ -233,7 +235,7 @@ export function restoreDreamProgress(dir: string, checkpoint: string) {
 const overviewChars = 9000;
 const searchChars = 6000;
 const resultChars = 6000;
-const refPattern = /^daylog:(\d{4}-\d{2}-\d{2}):(\d+)$/;
+const refPattern = /^daylog:(\d{4}-\d{2}-\d{2}):(0|[1-9]\d*)$/;
 
 function isLineStart(path: string, offset: number): boolean {
   if (offset === 0) return true;
@@ -251,7 +253,7 @@ function isLineStart(path: string, offset: number): boolean {
  * cursor; turn and result reads expand what the overview listed. Refs stay raw byte offsets.
  */
 export function createDreamDayLog(dir: string, date: string,
-  options: { timeZone?: string; replyTools?: readonly string[] } = {}) {
+  options: { timeZone?: string; replyTools?: readonly string[]; visible?(ref:string,record:DayLogRecord):boolean } = {}) {
   const replyTools = new Set(options.replyTools ?? DEFAULT_REPLY_TOOLS);
   const clock = new Intl.DateTimeFormat("sv-SE", {
     timeZone: options.timeZone ?? DEFAULT_TIME_ZONE, hour: "2-digit", minute: "2-digit",
@@ -270,15 +272,15 @@ export function createDreamDayLog(dir: string, date: string,
   const unfinished = () => days.filter(day => day.cursor.offset < day.size)
     .map(day => ({ date: day.date, from: day.cursor.offset }));
 
-  function scan(day: Day, from = 0): Positioned[] {
+  function scan(day: Day, from = 0) {
     const records: Positioned[] = [];
     let position = from;
     const cursor = scanFile(day.path, (record, end) => {
-      records.push({ offset: position, end, record });
+      if (!options.visible || options.visible("daylog:"+day.date+":"+position,record)) records.push({ offset: position, end, record });
       position = end;
     }, from, day.size);
     if (cursor && !sameFile(day.cursor, cursor)) throw new Error("原始日志在整理期间被替换。");
-    return records;
+    return { records, scanned: cursor?.offset ?? from };
   }
 
   function locate(ref: string): { day: Day; offset: number } | undefined {
@@ -286,13 +288,6 @@ export function createDreamDayLog(dir: string, date: string,
     const day = match && days.find(d => d.date === match[1]);
     const offset = Number(match?.[2]);
     return day && offset < day.size && isLineStart(day.path, offset) ? { day, offset } : undefined;
-  }
-
-  /** A listed turn moves the cursor only when the cursor sits inside it, so progress stays contiguous. */
-  function advance(day: Day, listed: readonly [start: number, next: number][]) {
-    for (const [start, next] of listed) {
-      if (start <= day.cursor.offset && next > day.cursor.offset) day.cursor.offset = next;
-    }
   }
 
   function overview(args: { date?: string; from?: string }): string {
@@ -310,14 +305,13 @@ export function createDreamDayLog(dir: string, date: string,
       if (!day) return "日志都看过了。";
       start = day.cursor.offset;
     }
-    const records = scan(day, start);
+    const { records, scanned } = scan(day, start);
     const turns = groupTurns(records);
-    const scanned = records.at(-1)?.end ?? start;
     const items: NonNullable<ReturnType<typeof overviewItem>>[] = [];
-    const listed: [number, number][] = [];
+    let listed = 0;
     let size = 0;
     let next: number | undefined;
-    for (const [index, turn] of turns.entries()) {
+    for (const turn of turns) {
       const item = overviewItem(turn, turnLines(turn, day.date, replyTools), day.date, clock);
       const cost = item ? JSON.stringify(item).length : 0;
       if (items.length && size + cost > overviewChars) {
@@ -326,25 +320,30 @@ export function createDreamDayLog(dir: string, date: string,
       }
       if (item) items.push(item);
       size += cost;
-      listed.push([turn.start, turns[index + 1]?.start ?? scanned]);
+      listed++;
     }
     const current = day;
     const later = days.filter(d => d !== current && d.cursor.offset < d.size).map(d => d.date);
-    const quiet = listed.length - items.length;
+    const quiet = listed - items.length;
     const text = JSON.stringify({
       date: day.date, turns: items,
       ...(quiet ? { quiet } : {}),
-      ...(next !== undefined ? { next: `daylog:${day.date}:${next}`, left: turns.length - listed.length } : {}),
+      ...(next !== undefined ? { next: `daylog:${day.date}:${next}`, left: turns.length - listed } : {}),
       ...(later.length ? { unread: later } : {}),
     });
-    pages.set(text, () => advance(current, listed));
+    // Include hidden spans, even on an entirely hidden page. A jump to a later
+    // page must never acknowledge a visible turn the reader skipped.
+    const through = next ?? scanned;
+    pages.set(text, () => {
+      if (start <= current.cursor.offset && through > current.cursor.offset) current.cursor.offset = through;
+    });
     return text;
   }
 
   function turn(args: { ref: string }): string {
     const found = locate(args.ref ?? "");
     if (!found) return "ref 请填日志目录里的 turn 或任一条 daylog ref。";
-    const whole = groupTurns(scan(found.day)).find(t => t.records.some(r => r.offset === found.offset));
+    const whole = groupTurns(scan(found.day).records).find(t => t.records.some(r => r.offset === found.offset));
     if (!whole) return "找不到这条 ref 所在的一轮。";
     return JSON.stringify(turnView(whole, turnLines(whole, found.day.date, replyTools), found.day.date, clock));
   }
@@ -353,7 +352,7 @@ export function createDreamDayLog(dir: string, date: string,
     const found = locate(args.ref ?? "");
     let hit: DayLogRecord | undefined;
     if (found) scanFile(found.day.path, record => { hit = record; return false; }, found.offset, found.day.size);
-    if (!found || !hit || hit.type === "turn/end") return "找不到这条记录。";
+    if (!found || !hit || (options.visible && !options.visible(args.ref.trim(), hit)) || hit.type === "turn/end") return "找不到这条记录。";
     const record = hit;
     const text = record.type === "tool/call" && replyTools.has(record.name)
       ? (() => { try { return replyText(record.arguments) ?? record.arguments; } catch { return record.arguments; } })()
@@ -380,7 +379,7 @@ export function createDreamDayLog(dir: string, date: string,
     let size = 0;
     let more = false;
     outer: for (const day of days) {
-      for (const turn of groupTurns(scan(day))) {
+      for (const turn of groupTurns(scan(day).records)) {
         for (const line of turnLines(turn, day.date, replyTools)) {
           const at = Date.parse(line.at);
           if (at < from || at >= to) continue;
@@ -434,8 +433,7 @@ function readDayLog(dir: string, replyTools: string[], before?: string) {
     const offsets: number[] = [];
     const cursor = scanFile(join(dir, name), (record, end) => {
       if (record.type === "tool/call" && !replies.has(record.name)) return;
-      // Result content remains in the raw log. Only call identity and success affect the projection.
-      records.push(record.type === "tool/result" ? { ...record, content: [] } : record);
+      records.push(dialogueRecord(record));
       offsets.push(end);
     });
     if (!cursor) continue;

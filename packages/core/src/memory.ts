@@ -1,3 +1,6 @@
+import { fail as invariantFailure } from "node:assert/strict";
+import { Layers, attributable, type Doc, type Edit, type Versions, type CycleCut, type Exclusion } from "./layers.ts";
+import { queryMemory } from "./query.ts";
 /**
  * Core PaMemory engine:
  * - Single-file dual-temporal SQLite store (facts + entities + tags + FTS5 + Float32 embeddings + staging_notes)
@@ -6,6 +9,7 @@
  * - Two-stage anti-echo Dreaming (Draft -> Local Top-K -> Reconcile) with trust guard, run lock & L1->L2 archival
  */
 import { randomUUID } from "node:crypto";
+import { setImmediate as yieldToLoop } from "node:timers/promises";
 import type { DatabaseSync } from "node:sqlite";
 import { composeAmendText, parseCorrection } from "./correction.ts";
 import { contentGrams, dedupeBatch, invalidationVerdict, isRestatement, jaccard, localDate, normalizeQuote, pastDueToEpisode, sourceMessage, userOnlyAsked } from "./dream-guards.ts";
@@ -38,6 +42,7 @@ import type {
   DreamNote,
   FactEvidence,
   FactKind,
+  JournalEntry,
   LlmPort,
   MemoryCorrection,
   MemoryFact,
@@ -60,6 +65,7 @@ import type {
 export interface PaMemoryOptions {
   /** SQLite file path or ":memory:" */
   dbPath: string;
+  limits?: Partial<Record<Doc, number>>;
   embedder?: EmbedderPort;
   reranker?: RerankerPort;
   planner?: QueryPlannerPort;
@@ -110,7 +116,7 @@ interface FactRow {
   subject: string | null;
   aspect: string | null;
   said_at: string | null;
-  source_ids: string | null;
+
 }
 
 /** Code-side facts about a Stage 1 draft: its key, and when and where the user said it. */
@@ -173,7 +179,7 @@ export function mergeLanesRoundRobin(first: RecallHit[], lanes: RecallHit[][], l
   const push = (h: RecallHit) => {
     const i = pos.get(h.fact.id);
     if (i !== undefined) {
-      if (h.score > out[i]!.score) out[i] = h;
+      if (h.score > out[i].score) out[i] = h;
       return;
     }
     if (out.length >= limit) return;
@@ -183,7 +189,7 @@ export function mergeLanesRoundRobin(first: RecallHit[], lanes: RecallHit[][], l
   for (const h of first) push(h);
   const depth = Math.max(0, ...lanes.map((l) => l.length));
   for (let rank = 0; rank < depth && out.length < limit; rank++) {
-    const tier = lanes.filter((l) => rank < l.length).map((l) => l[rank]!);
+    const tier = lanes.filter((l) => rank < l.length).map((l) => l[rank]);
     tier.sort((a, b) => b.score - a.score);
     for (const h of tier) push(h);
   }
@@ -202,13 +208,13 @@ function normalizeVector(vec: Float32Array): Float32Array | null {
   if (vec.length === 0) return null;
   let sumSq = 0;
   for (let i = 0; i < vec.length; i++) {
-    const x = vec[i]!;
+    const x = vec[i];
     sumSq += x * x;
   }
   if (sumSq === 0) return null;
   const inv = 1 / Math.sqrt(sumSq);
   const out = new Float32Array(vec.length);
-  for (let i = 0; i < vec.length; i++) out[i] = vec[i]! * inv;
+  for (let i = 0; i < vec.length; i++) out[i] = vec[i] * inv;
   return out;
 }
 
@@ -226,17 +232,17 @@ function buildVectorIndex(entries: Map<string, Float32Array>): VectorIndex {
   const idToRow = new Map<string, number>();
   const matrix = new Float32Array(ids.length * dim);
   for (let row = 0; row < ids.length; row++) {
-    idToRow.set(ids[row]!, row);
-    const vec = valid[row]!;
+    idToRow.set(ids[row], row);
+    const vec = valid[row];
     let sumSq = 0;
     for (let j = 0; j < dim; j++) {
-      const x = vec[j]!;
+      const x = vec[j];
       sumSq += x * x;
     }
     if (sumSq === 0) continue;
     const inv = 1 / Math.sqrt(sumSq);
     const base = row * dim;
-    for (let j = 0; j < dim; j++) matrix[base + j] = vec[j]! * inv;
+    for (let j = 0; j < dim; j++) matrix[base + j] = vec[j] * inv;
   }
   return { ids, idToRow, dim, matrix };
 }
@@ -254,8 +260,8 @@ function scanVectorIndex(
   for (let row = 0; row < ids.length; row++) {
     const base = row * dim;
     let dot = 0;
-    for (let j = 0; j < dim; j++) dot += matrix[base + j]! * qUnit[j]!;
-    if (dot >= floor) hits.push({ factId: ids[row]!, score: dot });
+    for (let j = 0; j < dim; j++) dot += matrix[base + j] * qUnit[j];
+    if (dot >= floor) hits.push({ factId: ids[row], score: dot });
   }
   return hits;
 }
@@ -267,11 +273,12 @@ function cosineInIndex(index: VectorIndex, factId: string, qUnit: Float32Array):
   const base = row * index.dim;
   const { matrix, dim } = index;
   let dot = 0;
-  for (let j = 0; j < dim; j++) dot += matrix[base + j]! * qUnit[j]!;
+  for (let j = 0; j < dim; j++) dot += matrix[base + j] * qUnit[j];
   return dot;
 }
 
 export class PaMemory {
+  readonly layers: Layers;
   private readonly db: DatabaseSync;
   private readonly embedder?: EmbedderPort;
   private readonly reranker?: RerankerPort;
@@ -288,6 +295,13 @@ export class PaMemory {
   private embCacheModel: string | null = null;
   private embCacheLoaded = false;
   private embIndex: VectorIndex | null = null;
+  private warming?: {
+    model: string;
+    revision: number;
+    readers: number;
+    stop: AbortController;
+    ready: Promise<Map<string, Float32Array>>;
+  };
 
   private snapshotBaseText: string | null = null;
   private staticEntityKeys = new Set<string>();
@@ -297,6 +311,7 @@ export class PaMemory {
 
   constructor(opts: PaMemoryOptions) {
     this.db = openMemoryDb(opts.dbPath);
+    this.layers = new Layers(this.db, opts.limits);
     this.embedder = opts.embedder;
     if (opts.reranker) {
       const explicit = opts.rerankProfile;
@@ -318,6 +333,7 @@ export class PaMemory {
   }
 
   close(): void {
+    this.warming?.stop.abort();
     this.db.close();
   }
 
@@ -341,6 +357,7 @@ export class PaMemory {
         createdAt: now,
         provenance: input.provenance,
         inferred,
+        subject: input.subject, aspect: input.aspect, sourceIds: input.sourceIds,
         supersedes: input.supersedes ?? [],
         runId: input.runId ?? null,
         kind,
@@ -349,18 +366,47 @@ export class PaMemory {
         entities: split.entities,
         tags: split.tags,
       });
+      if (input.supersedes?.length) this.layers.apply([],new Set(input.supersedes));
     });
 
     if (invalidAt === null && archivedAt === null) {
       this.recordDeltaEntities(split.entities);
     }
-    return this.getFact(id)!;
+    return (this.getFact(id) ?? invariantFailure("Expected this.getFact"));
+  }
+
+  query(argv: string[], signal: AbortSignal, allowDocs = true) {
+    return queryMemory(argv, signal, this.db, this.layers,
+      () => this.queryEmbeddings((this.embedder ?? invariantFailure("Expected this.embedder")).model, signal), this.embedder, this.reranker, allowDocs);
+  }
+
+  hasExperience() {
+    return !!this.db.prepare("SELECT 1 FROM facts UNION ALL SELECT 1 FROM raw_episodes LIMIT 1").get();
+  }
+
+  recalledFacts(refs: string[], limit: number): MemoryFact[] {
+    const now = new Date().toISOString();
+    const ids = (prefix: string) => JSON.stringify(refs.filter(ref => ref.startsWith(prefix)).map(ref => ref.slice(3)));
+    const rows = this.db.prepare("SELECT * FROM facts WHERE id IN (SELECT value FROM json_each(?)) AND valid_at<=? AND archived_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND (invalid_at IS NULL OR invalid_reason='superseded')")
+      .all(ids("L1/"),now,now) as unknown as FactRow[];
+    const found = new Map<string,MemoryFact>();
+    for (const fact of this.hydrateMany(rows)) {
+      const ref = "L1/"+fact.id;
+      found.set(ref,{...fact,id:ref,text:"["+fact.provenance.source+" · "+fact.provenance.trust+"] "+fact.text});
+    }
+    for (const r of this.db.prepare(`SELECT * FROM raw_episodes WHERE id IN (SELECT value FROM json_each(?)) AND ts<=? AND ${attributable}`).iterate(ids("L0/"),now)) {
+      const ref = "L0/"+r.id;
+      found.set(ref,{id:ref,text:"["+r.author+" · "+r.source+" · "+r.outcome+"] "+String(r.text).slice(0,600),
+        validAt:String(r.ts),invalidAt:null,createdAt:String(r.ts),inferred:false,entities:[],tags:[],
+        provenance:{ source:String(r.source),trust:r.trust as Trust }});
+    }
+    return refs.flatMap(ref => found.get(ref) ?? []).slice(0,limit);
   }
 
   getFact(id: string): MemoryFact | null {
     const row = this.db
       .prepare(
-        "SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids FROM facts WHERE id = ?",
+        "SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at FROM facts WHERE id = ?",
       )
       .get(id) as FactRow | undefined;
     if (!row) return null;
@@ -381,12 +427,40 @@ export class PaMemory {
   }
 
   factEvidence(id: string): FactEvidence[] {
-    return this.db.prepare("SELECT ref, quote, at FROM fact_evidence WHERE fact_id=? ORDER BY at, ref")
+    return this.db.prepare("SELECT CASE WHEN r.source='verified' THEN r.origin ELSE e.ref END ref,e.quote,e.at FROM fact_evidence e JOIN raw_episodes r ON r.id=e.ref WHERE fact_id=? ORDER BY e.at,e.ref")
       .all(id) as unknown as FactEvidence[];
   }
 
+  correctUnderstanding(ref: string, content: string, revision: number) {
+    const [level,doc,id] = ref.split("/");
+    if (level !== "L2" || (doc !== "user" && doc !== "self") || !id) throw new RangeError();
+    if (!content.trim()) return this.layers.apply([{doc,id,op:"retire",baseRevision:revision}]);
+    if (doc !== "user") throw new Error("自我理解可撤下，修订需要重新核对实际经历");
+    return tx(this.db,()=>{
+      const at = new Date().toISOString(), event = randomUUID();
+      const source = this.layers.observe({source:"correction",event,at,text:content,author:"user",trust:"user"});
+      if (!source) throw new Error("禁止记录");
+      const fid = "fact_"+event;
+      this.insertFactRowTx({id:fid,text:content,validAt:at,createdAt:at,invalidAt:null,provenance:{source:"correction",trust:"user"},
+        inferred:0,supersedes:[],runId:null,kind:"fact",expiresAt:null,archivedAt:null,entities:[],tags:[],sourceIds:[source.slice(3)]});
+      return this.layers.apply([{doc,id,op:"edit",content,refs:["L1/"+fid],baseRevision:revision}]);
+    });
+  }
+
+  forget(ref: string) {
+    const status = this.layers.revoke(ref);
+    this.embCacheLoaded=false;
+    this.embCache.clear();
+    this.embIndex=null;
+    this.snapshotBaseText=null;
+    this.deltaEntities=[];
+    this.staticEntityKeys.clear();
+    this.deltaEntityKeys.clear();
+    return status;
+  }
+
   mobileMemory(input: { action: string; id?: string; category?: string; query?: string; offset?: number;
-    version?: string; text?: string; requestId?: string }) {
+    version?: string; text?: string; requestId?: string }, timeZone = process.env.TZ || "Asia/Shanghai") {
     const category = (fact: MemoryFact) => {
       if (fact.kind === "profile") return "人";
       if (fact.kind === "preference") return "偏好";
@@ -405,34 +479,29 @@ export class PaMemory {
     };
     switch (input.action) {
       case "detail": return detail(input.id ?? "");
-      case "edit": {
-        const { id, version, requestId } = input;
+      case "edit": case "undo": case "correct": case "forget": case "add": case "amend": case "invalidate": case "exclude": {
+        const {action,id = "",requestId} = input;
         const text = input.text?.trim();
-        if (!id || !requestId || !text || text.length > 8000) return { status: 400 };
-        const now = new Date().toISOString();
-        const result = tx(this.db, () => {
-          const prior = this.db.prepare("SELECT fact_id, original_id, text FROM mobile_memory_requests WHERE id=?")
-            .get(requestId) as { fact_id: string; original_id: string; text: string } | undefined;
-          if (prior) return prior.original_id === id && prior.text === text ? detail(prior.fact_id) : { status: 409 };
-          const old = this.getFact(id);
-          if (!old) return { status: 404 };
-          if (id !== version || old.invalidAt !== null || old.archivedAt != null) return { status: 409 };
-          const next = `fact_${randomUUID()}`;
-          this.insertFactRowTx({
-            id: next, text, validAt: now, createdAt: now, invalidAt: null,
-            provenance: { source: "mobile", trust: "user", ref: id },
-            inferred: 0, supersedes: [id], runId: null, kind: old.kind ?? "fact",
-            expiresAt: old.expiresAt ?? null, archivedAt: null, entities: old.entities, tags: old.tags,
-            subject: old.subject, aspect: old.aspect, saidAt: now, sourceIds: old.sourceIds,
-          });
-          this.db.prepare("INSERT INTO fact_evidence SELECT ?,ref,quote,at FROM fact_evidence WHERE fact_id=?").run(next, id);
-          this.db.prepare("INSERT INTO mobile_memory_requests VALUES (?,?,?,?)").run(requestId, next, id, text);
-          return detail(next);
+        const forget = action==="forget" || action==="exclude";
+        if ((!id && action!=="add") || (!forget && !["undo","invalidate"].includes(action) && !text) || (text?.length ?? 0)>8000) return { status:400 };
+        const ref = !id ? "" : action==="undo" ? "batch/"+id : /^L[012]\//.test(id) ? id : "L1/"+id;
+        const content = "用户通过移动端提出" + ({edit:"更正",undo:"撤回整理批次",forget:"遗忘指定经历",exclude:"持续排除指定来源",
+          correct:"纠正",amend:"修订",add:"记住",invalidate:"作废"}[action]) + " " + ref + (forget || !text ? "" : "，用户原话："+text);
+        return tx(this.db,()=>{
+          const key = requestId ?? (action==="undo" ? "undo:"+ref : randomUUID());
+          const prior=this.db.prepare("SELECT j.id,j.content FROM journal_requests q JOIN journal_entries j ON j.id=q.entry WHERE q.id=?").get(key);
+          const response = (entry:number) => ({status:202,data:{pending:true,journalId:entry,message:"已记入日记，待夜间整理"}});
+          if (prior) return prior.content===content ? response(Number(prior.id)) : {status:409};
+          if (action==="edit" && (input.version!==id || this.getFact(id)?.invalidAt!==null)) return {status:409};
+          if (action==="undo" && !this.db.prepare("SELECT 1 FROM mobile_dream_batches WHERE id=?").get(id)) return {status:404};
+          const now=new Date();
+          const source=this.layers.observe({source:"mobile",event:key,at:now.toISOString(),author:"user",trust:"user",text:content});
+          if (!source) throw new Error("来源不可用");
+          const {id:entry}=this.appendJournal(content,[source,ref].filter(Boolean),timeZone,now);
+          this.db.prepare("INSERT INTO journal_requests VALUES(?,?)").run(key,entry);
+          return response(entry);
         });
-        if (result.status === 200) this.rebuildDailyEntitySnapshot();
-        return result;
       }
-      case "undo": return { status: this.undoMobileDream(input.id ?? "") };
       case "export": {
         const rows = this.db.prepare("SELECT * FROM facts ORDER BY rid").all() as unknown as FactRow[];
         return { status: 200, data: { facts: this.hydrateMany(rows).map(fact => ({
@@ -469,44 +538,24 @@ export class PaMemory {
       .run(id, date, JSON.stringify(changes));
   }
 
-  private undoMobileDream(id: string): number {
-    const status = tx(this.db, () => {
-      const batch = this.db.prepare("SELECT changes,undone_at FROM mobile_dream_batches WHERE id=?")
-        .get(id) as { undone_at: string | null; changes: string } | undefined;
-      if (!batch) return 404;
-      if (batch.undone_at) return 200;
-      const changes = JSON.parse(batch.changes) as { id: string; added: boolean; after: unknown }[];
-      const read = this.db.prepare("SELECT invalid_at,invalidated_by,invalid_reason FROM facts WHERE id=?");
-      for (const change of changes) {
-        if (JSON.stringify(read.get(change.id)) !== JSON.stringify(change.after)) return 409;
-      }
-      const now = new Date().toISOString();
-      const update = this.db.prepare("UPDATE facts SET invalid_at=?,invalidated_by=NULL,invalid_reason=? WHERE id=?");
-      for (const change of changes) {
-        update.run(change.added ? now : null, change.added ? "dream-batch-undone" : null, change.id);
-        this.deleteCachedEmb(change.id);
-      }
-      this.db.prepare("UPDATE mobile_dream_batches SET undone_at=? WHERE id=?").run(now, id);
-      return 200;
-    });
-    if (status === 200) this.rebuildDailyEntitySnapshot();
-    return status;
-  }
-
   listNegatives(): { id: string; text: string; source: string; createdAt: string }[] {
     return this.db.prepare("SELECT id,text,source,created_at AS createdAt FROM negatives ORDER BY created_at DESC")
       .all() as ReturnType<PaMemory["listNegatives"]>;
   }
 
-  async negativeEmbedding(text: string): Promise<Float32Array | undefined> {
-    if (!this.embedder || !this.db.prepare("SELECT 1 FROM negatives WHERE embedding IS NOT NULL LIMIT 1").get()) return;
-    return (await this.embedder.embed([text]))[0];
+  private async negativeEmbeddings(texts: string[]): Promise<Float32Array[]> {
+    if (!texts.length || !this.embedder || !this.db.prepare("SELECT 1 FROM negatives WHERE embedding IS NOT NULL LIMIT 1").get()) return [];
+    return this.embedder.embed(texts);
   }
 
-  matchesNegative(text: string, vector?: Float32Array): boolean {
+  async negativeEmbedding(text: string): Promise<Float32Array | undefined> {
+    return (await this.negativeEmbeddings([text]))[0];
+  }
+
+  matchesNegative(text: string, vector?: Float32Array, rows?: { text: string; embedding: Uint8Array | null }[]): boolean {
     const normalized = normalizeQuote(text);
     const grams = contentGrams(text);
-    const negatives = this.db.prepare("SELECT text,embedding FROM negatives").all() as { text: string; embedding: Uint8Array | null }[];
+    const negatives = rows ?? this.db.prepare("SELECT text,embedding FROM negatives").all() as { text: string; embedding: Uint8Array | null }[];
     return negatives.some(n => {
       const negative = normalizeQuote(n.text);
       if (negative && (normalized.includes(negative) || jaccard(grams, contentGrams(n.text)) >= 0.8)) return true;
@@ -516,9 +565,85 @@ export class PaMemory {
     });
   }
 
+  async mayRemember(texts: string[]) {
+    if (texts.some(t => this.matchesNegative(t))) return false;
+    const vectors = await this.negativeEmbeddings(texts);
+    return !texts.some((t, i) => this.matchesNegative(t, vectors[i]));
+  }
+
+  async journalWrite(content: string, refs: string[], timeZone: string, signal?: AbortSignal, beforeWrite?: () => void) {
+    content = content.trim();
+    if (!content) return { ok: false, error: "日记内容为空。" };
+    const blocked = (vector?: Float32Array) => this.matchesNegative(content, vector) || refs.some(ref => this.matchesNegative(ref));
+    if (blocked()) return { ok: false, error: "匹配了用户的别记要求。" };
+    const vector = await this.negativeEmbedding(content);
+    signal?.throwIfAborted();
+    if (blocked(vector)) return { ok: false, error: "匹配了用户的别记要求。" };
+    beforeWrite?.();
+    return this.appendJournal(content,refs,timeZone,new Date());
+  }
+
+  private appendJournal(content:string,refs:string[],timeZone:string,now:Date) {
+    const date = localDate(now, timeZone);
+    const timestamp = now.toISOString();
+    const row = this.db.prepare("INSERT INTO journal_entries(day,ts,content,refs) VALUES (?,?,?,?)")
+      .run(date, timestamp, content, JSON.stringify(refs));
+    return { ok: true, id: Number(row.lastInsertRowid), date, timestamp, message:"已记入日记，待夜间整理" };
+  }
+
+  journalRange(after: number, through: number, page = 1) {
+    const size = 20;
+    const count = this.db.prepare("SELECT count(*) total FROM journal_entries WHERE id>? AND id<=?").get(after, through) ?? invariantFailure("Expected this.db.prepare");
+    const pages = Math.max(1, Math.ceil(Number(count.total) / size));
+    if (!Number.isInteger(page) || page < 1 || page > pages) throw new RangeError("日记页码超出范围");
+    const rows = this.db.prepare("SELECT id,day,ts timestamp,content,refs FROM journal_entries WHERE id>? AND id<=? ORDER BY id LIMIT ? OFFSET ?")
+      .all(after, through, size, (page - 1) * size);
+    const entries = rows.map(r => ({ ...r, timestamp: String(r.timestamp), refs: JSON.parse(String(r.refs)) as string[] }))
+      .filter(r => !r.refs.some(ref => this.layers.hiddenJournalRef(ref, r.timestamp)));
+    return { page: page + "/" + pages, entries, end: Number(rows.at(-1)?.id ?? after) };
+  }
+
+  async journalRead(timeZone: string, date = localDate(new Date(), timeZone), heartbeatOnly = false) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date)) || new Date(date).toISOString().slice(0, 10) !== date) {
+      return { ok: false, error: "请按 YYYY-MM-DD 填写有效的日期。" };
+    }
+    const rows = this.db.prepare("SELECT id,ts AS timestamp,content,refs FROM journal_entries WHERE day=? ORDER BY id")
+      .all(date) as (Omit<JournalEntry, "refs"> & { refs: string })[];
+    const visible = (entry: JournalEntry, vector?: Float32Array) =>
+      !entry.refs.some(ref=>this.layers.hiddenJournalRef(ref,entry.timestamp)) && !this.matchesNegative(entry.content, vector) && !entry.refs.some(r => this.matchesNegative(r));
+    const entries = rows.map(row => ({ ...row, refs: JSON.parse(row.refs) as string[] }))
+      .filter(e => (!heartbeatOnly || e.refs.some(r => r.startsWith("heartbeat:"))) && visible(e));
+    // A user may have opted out after writing. Exclude exact matches before sending anything to the embedder.
+    const vectors = await this.negativeEmbeddings(entries.map(e => e.content));
+    return { ok: true, date, entries: entries.filter((e, i) => visible(e, vectors[i])) };
+  }
+
+  /** Local snapshot. Recheck reflection visibility before passing a saved note to an agent. */
   getDreamNote(date: string): DreamNote | undefined {
     const row = this.db.prepare("SELECT json FROM dream_notes WHERE date=?").get(date) as { json: string } | undefined;
-    return row && JSON.parse(row.json);
+    if (!row) return;
+    const note: DreamNote = JSON.parse(row.json);
+    this.filterDreamRefs(note);
+    if (note.reflection && this.matchesNegative(note.reflection)) delete note.reflection;
+    return note;
+  }
+
+  private filterDreamRefs(note: DreamNote, blocked = new Set<string>()) {
+    const unavailable = (ref:string) => blocked.has(ref) || this.layers.hidden(ref) || this.layers.hidden(`origin:${ref}`);
+    if (note.followups) note.followups = note.followups.filter(f => !f.refs.some(unavailable));
+    // Compare complete references so that excluding mail:1 leaves mail:10 intact.
+    const refs = note.reflection?.match(/(?:L[012]\/|[\w-]+:)[\w%:@.~/-]+/g);
+    if (refs?.some(ref=>unavailable(ref) || (/[.:]$/.test(ref) && unavailable(ref.replace(/[.:]+$/,""))))) delete note.reflection;
+  }
+
+  async visibleDreamNote(note: DreamNote): Promise<DreamNote> {
+    const { reflection, ...rest } = note;
+    if (!reflection || this.matchesNegative(reflection)) return rest;
+    const vector = await this.negativeEmbedding(reflection).catch(error => {
+      this.onDegrade?.("reflection_negative_embedder", error);
+      return null;
+    });
+    return vector === null || this.matchesNegative(reflection, vector) ? rest : note;
   }
 
   saveDreamNote(note: DreamNote): void {
@@ -536,13 +661,34 @@ export class PaMemory {
     for (const row of rows) if (Number.isFinite(Date.parse(row.ts)) && localDate(new Date(row.ts), timeZone) < before) remove.run(row.id);
   }
 
-  commitToolDream(note: DreamNote, proposals: readonly AcceptedDreamProposal[], now: Date, before: string,
-    checkpoint: string, timeZone: string): void {
+  commitToolDream(note: DreamNote, proposals: readonly AcceptedDreamProposal[], now: Date, _before: string,
+    checkpoint: string, _timeZone: string, edits: Edit[] = [], base?: Versions, cut?: CycleCut, exclusions:Exclusion[]=[]): void {
     const at = now.toISOString();
     tx(this.db, () => {
+      const current = this.layers.versions();
+      if (base && (base.user !== current.user || base.self !== current.self || base.revocation !== current.revocation)) throw new Error("整理期间记忆已变化");
+      if (this.getDreamNote(note.date)) throw new Error("当晚已提交");
+      const removal = this.layers.exclusionPlan(exclusions);
+      const blocked = new Set([...removal.raw].map(id=>"L0/"+id));
+      for (const id of removal.raw) {
+        for (const log of this.db.prepare("SELECT ref FROM episode_logs WHERE id=?").iterate(id)) blocked.add(String(log.ref));
+        const source = this.db.prepare("SELECT daylog,origin FROM raw_episodes WHERE id=?").get(id);
+        if (source?.daylog) blocked.add(String(source.daylog));
+        if (String(source?.origin).startsWith("daylog:")) blocked.add(String(source?.origin));
+      }
+      // Exclusions and edits belong to the same revision of each document.
+      const changedDocs = new Set<Doc>();
+      this.layers.remove(removal, changedDocs);
+      for (const id of removal.facts) this.deleteCachedEmb(id);
+      const dropped = new Set(removal.facts);
       const added: string[] = [], closed: string[] = [];
-      const insertEvidence = this.db.prepare("INSERT OR IGNORE INTO fact_evidence(fact_id,ref,quote,at) VALUES(?,?,?,?)");
+      const insertEvidence = this.db.prepare("INSERT OR IGNORE INTO fact_evidence(fact_id,ref,quote,at,start_pos,end_pos) VALUES(?,?,?,?,?,?)");
       for (const p of proposals) {
+        if (p.evidence.some(e=>blocked.has(e.ref) || this.layers.excluded(e.ref,e.at,removal)) ||
+          p.targets.some(t=>dropped.has(t.id))) {
+          if (p.op !== "invalidate") dropped.add(p.id);
+          continue;
+        }
         for (const prior of p.targets) {
           if (this.getFact(prior.id)?.invalidAt !== null) throw new Error("整理期间目标记忆已改变。");
         }
@@ -565,13 +711,35 @@ export class PaMemory {
           added.push(p.id);
           closed.push(...p.targets.map(fact => fact.id));
         }
-        for (const e of p.evidence) insertEvidence.run(p.id, e.ref, e.quote, e.at);
+        if (!p.evidence.length) throw new Error("L1 缺少证据");
+        for (const e of p.evidence) {
+          // A proposal may mix actors. Its strongest source must never relabel another speaker.
+          const trust = e.trust ?? p.trust;
+          let id = e.ref.startsWith("L0/") ? e.ref.slice(3) : this.db.prepare("SELECT id FROM raw_episodes WHERE (daylog=? OR (origin=? AND ts=?)) AND trust=? AND instr(text,?)>0 LIMIT 1").get(e.ref,e.ref,e.at,trust,e.quote)?.id;
+          if (!id && !/^L[012]\//.test(e.ref)) id = this.layers.observe({source:"verified", event:randomUUID(),
+            at:e.at, text:e.quote,author:this.layers.evidenceSource(e.ref,trust).author,trust,origin:e.ref})?.slice(3);
+          const row = id && this.db.prepare("SELECT text FROM raw_episodes WHERE id=?").get(id);
+          if (!row) throw new Error("证据已撤回");
+          const text = String(row.text), start = text.indexOf(e.quote);
+          if (start < 0) throw new Error("原文引用不匹配");
+          insertEvidence.run(p.id,String(id),e.quote,e.at,start,start+e.quote.length);
+        }
       }
+      const keep = (f:{factId:string}) => !dropped.has(f.factId);
+      note.added = note.added.filter(keep);
+      note.changed = note.changed.filter(keep);
+      note.invalidated = note.invalidated.filter(item=>keep(item) && closed.includes(item.factId));
+      note.questions = note.questions.filter(q=>!q.about.some(id=>dropped.has(id.replace(/^L1\//,""))));
+      const noteRefs = new Set([...blocked,...removal.events.values(),...[...dropped].map(id=>`L1/${id}`)]);
+      this.filterDreamRefs(note,noteRefs);
+      note.versions = this.layers.apply(edits.filter(e=>!e.refs?.some(ref=>dropped.has(ref.slice(3))) &&
+        (e.op==="add" || this.layers.entries(e.doc,e.id,true).some(row=>row.status==="active"))),new Set(closed), changedDocs);
+      this.db.prepare("INSERT INTO dream_versions VALUES(?,?)").run(note.date,JSON.stringify(note.versions));
+      this.layers.commitCycle(note.date,cut ?? this.layers.cycle(),note.reflection);
       this.saveDreamNote(note);
       this.saveMobileDream(`tool:${note.date}`, note.date, added, closed);
       this.db.prepare("INSERT OR REPLACE INTO meta_snapshots(key,value,updated_at) VALUES('tool_dream_checkpoint',?,?)").run(checkpoint, at);
-      // Retain notes for current-day and unread log records.
-      this.clearDreamStaging(before, timeZone);
+
     });
     this.archiveExpiredFacts(now, 14);
     this.rebuildDailyEntitySnapshot(now);
@@ -587,7 +755,7 @@ export class PaMemory {
     if (uniq.length === 0) return out;
     const rows = this.db
       .prepare(
-        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids, invalidated_by
+        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, invalidated_by
          FROM facts WHERE invalidated_by IN (${uniq.map(() => "?").join(",")}) AND invalid_reason = 'superseded'
          ORDER BY invalid_at DESC, rid DESC`,
       )
@@ -595,7 +763,7 @@ export class PaMemory {
     const facts = this.hydrateMany(rows);
     rows.forEach((r, i) => {
       const list = out.get(r.invalidated_by) ?? [];
-      if (list.length < perFact) list.push(facts[i]!);
+      if (list.length < perFact) list.push(facts[i]);
       out.set(r.invalidated_by, list);
     });
     return out;
@@ -619,7 +787,7 @@ export class PaMemory {
     if (uniq.length === 0) return out;
     const rows = this.db
       .prepare(
-        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids, fact_key
+        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, fact_key
          FROM facts WHERE fact_key IN (${uniq.map(() => "?").join(",")}) AND invalid_at IS NULL AND archived_at IS NULL
          ORDER BY created_at ASC`,
       )
@@ -627,7 +795,7 @@ export class PaMemory {
     const facts = this.hydrateMany(rows);
     rows.forEach((r, i) => {
       const list = out.get(r.fact_key) ?? [];
-      list.push(facts[i]!);
+      list.push(facts[i]);
       out.set(r.fact_key, list);
     });
     return out;
@@ -637,7 +805,7 @@ export class PaMemory {
     const where = opts?.includeArchived ? "invalid_at IS NULL" : "invalid_at IS NULL AND archived_at IS NULL";
     const rows = this.db
       .prepare(
-        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids
+        `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at
          FROM facts WHERE ${where} ORDER BY valid_at ASC, id ASC`,
       )
       .all() as unknown as FactRow[];
@@ -647,7 +815,7 @@ export class PaMemory {
   /** Embed facts matching scope (default active non-archived) that lack a stored embedding for the current model. */
   /** Query-side embeddings: the embedder's embedQuery when it has one (instruction-tuned models), else embed. */
   private embedQueries(texts: string[]): Promise<Float32Array[]> {
-    const e = this.embedder!;
+    const e = this.embedder ?? invariantFailure("Expected this.embedder");
     return e.embedQuery ? e.embedQuery(texts) : e.embed(texts);
   }
 
@@ -672,12 +840,14 @@ export class PaMemory {
       return ents.length > 0 ? `${m.text}（相关：${ents.join("、")}）` : m.text;
     });
 
+    const epoch = this.layers.versions().revocation;
     const vectors = await this.embedder.embed(textsToEmbed);
+    if (epoch !== this.layers.versions().revocation) return 0;
     tx(this.db, () => {
       const stmt = this.db.prepare("INSERT OR REPLACE INTO fact_embeddings (fact_id, model, dim, vec) VALUES (?, ?, ?, ?)");
       for (let i = 0; i < missing.length; i++) {
-        const v = vectors[i]!;
-        const m = missing[i]!;
+        const v = vectors[i];
+        const m = missing[i];
         stmt.run(m.id, model, v.length, encodeFloat32(v));
         if (this.embCacheLoaded && this.embCacheModel === model && m.invalid_at === null && m.archived_at === null) {
           this.setCachedEmb(m.id, v);
@@ -864,7 +1034,7 @@ export class PaMemory {
 
     const lines: string[] = [];
     for (const tag of [...byTag.keys()].sort()) {
-      const ents = [...byTag.get(tag)!].sort();
+      const ents = [...(byTag.get(tag) ?? invariantFailure("Expected byTag.get"))].sort();
       if (ents.length > 0) lines.push(`[${tag}] ${ents.join("、")}`);
     }
     const text = lines.join("\n");
@@ -1010,7 +1180,7 @@ export class PaMemory {
     for (const r of rows) {
       if ([...r.k].length < 2 || isValueLikeEntity(r.entity) || !q.includes(r.k)) continue;
       let m = byKey.get(r.k);
-      if (!m) byKey.set(r.k, (m = { entity: r.entity, ids: new Set() }));
+      if (!m) { m = { entity: r.entity, ids: new Set() }; byKey.set(r.k, m); }
       m.ids.add(r.id);
     }
     const ids: string[] = [];
@@ -1180,7 +1350,7 @@ export class PaMemory {
       return this.filterHybridFallback(candidates, cfg.vectorFloor, cfg.limit);
     }
 
-    let reranked;
+    let reranked: Awaited<ReturnType<RerankerPort["rerank"]>>;
     try {
       reranked = await this.reranker.rerank(
         query,
@@ -1215,7 +1385,7 @@ export class PaMemory {
       return fused.slice(0, cfg.limit).map((x) => x.cand);
     }
 
-    const top = fused[0]!;
+    const top = fused[0];
     if (top.combined < primaryFloor) return [];
 
     const relGap = cfg.relGap ?? 0.14;
@@ -1334,13 +1504,13 @@ export class PaMemory {
     for (let rank = 0; rank < maxDepth; rank++) {
       const tier: RecallHit[] = [];
       for (const laneHits of laneResults) {
-        if (rank < laneHits.length) tier.push(laneHits[rank]!);
+        if (rank < laneHits.length) tier.push(laneHits[rank]);
       }
       tier.sort((a, b) => b.score - a.score);
       for (const h of tier) {
         const existingIdx = seenIndex.get(h.fact.id);
         if (existingIdx !== undefined) {
-          if (h.score > ordered[existingIdx]!.score) ordered[existingIdx] = h;
+          if (h.score > ordered[existingIdx].score) ordered[existingIdx] = h;
           continue;
         }
         seenIndex.set(h.fact.id, ordered.length);
@@ -1394,6 +1564,7 @@ export class PaMemory {
       const text = input.text?.trim();
       if (!text) return { ok: false, action: "add", reason: "Missing text for add action" };
       const created = this.addFact({
+        sourceIds:[(this.layers.observe({source,event:randomUUID(),at:now,author:"user",trust:effTrust,text}) ?? invariantFailure("Expected this.layers.observe")).slice(3)],
         text,
         validAt: now,
         provenance: { source, trust: effTrust },
@@ -1412,7 +1583,7 @@ export class PaMemory {
       return { ok: true, action: "add", createdFact: created };
     }
 
-    const normalizedFactId = input.factId?.trim().replace(/^\[|\]$/g, "") || undefined;
+    const normalizedFactId = input.factId?.trim().replace(/^\[|\]$/g, "").replace(/^L1\//,"") || undefined;
     let target: MemoryFact | null = normalizedFactId ? this.getFact(normalizedFactId) : null;
     if (!target && input.targetQuery) {
       const hits = await this.deepSearch({
@@ -1424,10 +1595,7 @@ export class PaMemory {
       target = hits[0]?.fact ?? null;
     }
     if (!target && input.doNotRecord && !normalizedFactId && !input.targetQuery && input.text?.trim()) {
-      const text = input.text.trim();
-      const negativeId = this.insertNegative(text, source, now);
-      await this.embedNegative(negativeId, text);
-      return { ok: true, action: "invalidate", negativeId };
+      return {ok:false,action:"invalidate",reason:"请通过日记指定来源，由夜间整理处理"};
     }
     if (!target) {
       return { ok: false, action: input.action, reason: "Target fact not found" };
@@ -1437,15 +1605,18 @@ export class PaMemory {
     }
 
     if (input.action === "invalidate") {
-      const negativeId = tx(this.db, () => {
+      if (input.doNotRecord) {
+        this.forget("L1/"+target.id);
+        return {ok:true,action:"invalidate",closedFactId:target.id,negativeId:"excluded"};
+      }
+      tx(this.db, () => {
         this.db
           .prepare("UPDATE facts SET invalid_at = ?, invalid_reason = ? WHERE id = ? AND invalid_at IS NULL")
-          .run(now, "user_feedback", target!.id);
-        this.deleteCachedEmb(target!.id);
-        return input.doNotRecord ? this.insertNegative(target!.text, source, now) : undefined;
+          .run(now, "user_feedback", target.id);
+        this.deleteCachedEmb(target.id);
+        this.layers.apply([],new Set([target.id]));
       });
-      if (negativeId) await this.embedNegative(negativeId, target.text);
-      return { ok: true, action: "invalidate", closedFactId: target.id, negativeId };
+      return { ok: true, action: "invalidate", closedFactId: target.id };
     }
 
     const newPart = input.text?.trim();
@@ -1489,6 +1660,7 @@ export class PaMemory {
     entities = entities.filter((e) => !isValueLikeEntity(e));
 
     const created = this.addFact({
+      sourceIds:[(this.layers.observe({source,event:randomUUID(),at:now,author:"user",trust:effTrust,text:newPart}) ?? invariantFailure("Expected this.layers.observe")).slice(3)],
       text: finalText,
       validAt: now,
       provenance: { source, trust: effTrust },
@@ -1526,7 +1698,7 @@ export class PaMemory {
     for (const r of rows) {
       if (!q.includes(r.k)) continue;
       let m = byKey.get(r.k);
-      if (!m) byKey.set(r.k, (m = { entity: r.entity, live: new Set(), dead: new Set() }));
+      if (!m) { m = { entity: r.entity, live: new Set(), dead: new Set() }; byKey.set(r.k, m); }
       (r.live ? m.live : m.dead).add(r.id);
     }
     const active: string[] = [];
@@ -1598,10 +1770,10 @@ export class PaMemory {
     const ranked = await this.reranker.rerank(query, facts.map((f) => f.text), facts.length);
     const linkedSet = new Set(linked.map((r) => r.id));
     return ranked
-      .filter((r) => linkedSet.has(facts[r.index]!.id) || r.score >= 0.45)
+      .filter((r) => linkedSet.has(facts[r.index].id) || r.score >= 0.45)
       .slice(0, 2)
       .map((r) => ({
-        fact: facts[r.index]!,
+        fact: facts[r.index],
         score: r.score,
         lexicalScore: 0,
         vectorScore: 0,
@@ -1626,7 +1798,7 @@ export class PaMemory {
     const todayNotesText = stagingNotes.length > 0 ? this.formatStagingNotesForPlanner(stagingNotes) : undefined;
     const tail = await this.findTailHintsInternal(query, 8, cfg.scope);
 
-    let plan = await this.planner!.plan(query, {
+    let plan = await (this.planner ?? invariantFailure("Expected this.planner")).plan(query, {
       entityIndex,
       todayNotesText,
       tailEntityHints: tail.entities.length > 0 ? tail.entities : undefined,
@@ -1709,7 +1881,7 @@ export class PaMemory {
         const lanesToEmbed = searchLanes.filter((lane) => lane !== query);
         const embedded = lanesToEmbed.length > 0 ? await this.embedQueries(lanesToEmbed) : [];
         let cursor = 0;
-        dirVecs = searchLanes.map((lane) => (lane === query ? tail.queryVec! : embedded[cursor++]!));
+        dirVecs = searchLanes.map((lane) => (lane === query ? (tail.queryVec ?? invariantFailure("Expected tail.queryVec")) : embedded[cursor++]));
       } else {
         dirVecs = await this.embedQueries(searchLanes);
       }
@@ -1726,7 +1898,7 @@ export class PaMemory {
       return { plan, hits: [...stagingHits, ...lexHits].slice(0, effectiveLimit) };
     }
 
-    const vecIndex = this.getVectorIndex(this.embedder!.model, cfg.scope);
+    const vecIndex = this.getVectorIndex((this.embedder ?? invariantFailure("Expected this.embedder")).model, cfg.scope);
     const isHistorical = Boolean(cfg.scope.includeInvalidated || cfg.scope.includeArchived);
     const baseFloor = Math.max(cfg.rerankThreshold, 0.54);
     const primaryFloor = isAgg || isHistorical ? Math.min(baseFloor, 0.48) : baseFloor;
@@ -1736,7 +1908,7 @@ export class PaMemory {
 
     const perDirResults = await Promise.all(
       searchLanes.map(async (dir, idx) => {
-        const qVec = dirVecs[idx]!;
+        const qVec = dirVecs[idx];
         const lexRanked = this.lexicalSearch(dir, cfg.tagFilter, perDirPool, cfg.scope);
 
         const topMatches = scanVectorIndex(vecIndex, qVec, cfg.vectorFloor);
@@ -1757,9 +1929,9 @@ export class PaMemory {
         if (cands.length === 0) return [] as RecallHit[];
         this.backfillVectorScores(cands, vecIndex, qVec);
 
-        let reranked;
+        let reranked: Awaited<ReturnType<RerankerPort["rerank"]>>;
         try {
-          reranked = await this.reranker!.rerank(
+          reranked = await (this.reranker ?? invariantFailure("Expected this.reranker")).rerank(
             dir,
             cands.map((c) => c.fact.text),
             cands.length,
@@ -1771,7 +1943,7 @@ export class PaMemory {
 
         const fused = reranked
           .map((item) => {
-            const cand = cands[item.index]!;
+            const cand = cands[item.index];
             cand.rerankScore = item.score;
             const lexBonus = cand.lexicalScore >= 2 ? 0.04 : 0;
             const combined = 0.55 * item.score + 0.45 * cand.vectorScore + lexBonus;
@@ -1917,7 +2089,8 @@ export class PaMemory {
       const meta: DraftMeta[] = drafts.map((d) => {
         const src = d.src.map((id) => byMsgId.get(id)).filter((e): e is SessionEntry => !!e);
         const ts = src.map((e) => e.ts).sort();
-        if (d.category && !d.entities.some((e) => normKey(e) === normKey(d.category!))) d.entities.push(d.category);
+        const category = d.category;
+        if (category && !d.entities.some((e) => normKey(e) === normKey(category))) d.entities.push(category);
         return { key: factKey(d.subject, d.aspect), subject: d.subject, aspect: d.aspect, saidAt: ts.at(-1) ?? null, sourceIds: src.map((e) => e.id) };
       });
       const keyedOld = this.activeFactsByKey(meta.map((m) => m.key).filter((k): k is string => !!k));
@@ -1989,7 +2162,7 @@ export class PaMemory {
         const di = item.draft !== undefined && item.draft >= 0 && item.draft < drafts.length
           ? item.draft
           : drafts.findIndex((d) => d.text === item.text);
-        const m = di >= 0 ? meta[di]! : null;
+        const m = di >= 0 ? meta[di] : null;
         if (item.op === "ADD" || item.supersedes.length === 0) {
           planned.push({ ...item, supersedes: [], meta: m });
           continue;
@@ -2064,14 +2237,14 @@ export class PaMemory {
           newIds.length
             ? (this.db
                 .prepare(
-                  `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids
+                  `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at
                    FROM facts WHERE id IN (${newIds.map(() => "?").join(",")})`,
                 )
                 .all(...newIds) as unknown as FactRow[])
             : [],
         );
         const byNewId = new Map(createdFacts.map((f) => [f.id, f]));
-        const orderedNewFacts = newIds.map((id) => byNewId.get(id)!).filter(Boolean);
+        const orderedNewFacts = newIds.map((id) => (byNewId.get(id) ?? invariantFailure("Expected byNewId.get"))).filter(Boolean);
 
         const digestFacts = pickDigestFacts(orderedNewFacts, 5);
         digest =
@@ -2207,22 +2380,6 @@ export class PaMemory {
 
   // ───────────────────────── internals ─────────────────────────
 
-  private insertNegative(text: string, source: string, at: string): string {
-    const id = `negative_${randomUUID()}`;
-    this.db.prepare("INSERT INTO negatives(id,text,source,created_at) VALUES(?,?,?,?)").run(id, text, source, at);
-    return id;
-  }
-
-  private async embedNegative(id: string, text: string): Promise<void> {
-    if (!this.embedder) return;
-    try {
-      const [vector] = await this.embedder.embed([text]);
-      if (vector) this.db.prepare("UPDATE negatives SET embedding=? WHERE id=?").run(encodeFloat32(vector), id);
-    } catch (err) {
-      this.onDegrade?.("negative_embedder", err);
-    }
-  }
-
   private insertFactRowTx(row: {
     id: string;
     text: string;
@@ -2255,8 +2412,8 @@ export class PaMemory {
 
     const ins = this.db.prepare(
       `INSERT INTO facts (id, text, valid_at, invalid_at, created_at, provenance, inferred, run_id, kind, expires_at, archived_at,
-                          subject, aspect, fact_key, said_at, source_ids)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                          subject, aspect, fact_key, said_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const res = ins.run(
       row.id,
@@ -2274,10 +2431,12 @@ export class PaMemory {
       row.aspect ?? null,
       factKey(row.subject, row.aspect),
       row.saidAt ?? null,
-      row.sourceIds?.length ? JSON.stringify(row.sourceIds) : null,
+
     );
     const rid = Number(res.lastInsertRowid);
-
+    if (row.sourceIds && (row.runId || row.provenance.source !== "dreaming")) for (const ref of row.sourceIds) {
+      this.db.prepare("INSERT OR IGNORE INTO fact_evidence(fact_id,ref,quote,at,end_pos) SELECT ?,id,text,ts,length(text) FROM raw_episodes WHERE id=?").run(row.id, ref);
+    }
     this.db.prepare("INSERT INTO facts_fts (rowid, text) VALUES (?, ?)").run(rid, row.text);
 
     const entStmt = this.db.prepare("INSERT OR IGNORE INTO fact_entities (fact_id, entity, entity_key) VALUES (?, ?, ?)");
@@ -2392,6 +2551,12 @@ export class PaMemory {
   private hydrateMany(rows: FactRow[]): MemoryFact[] {
     if (rows.length === 0) return [];
     const ids = rows.map((r) => r.id);
+    const evidence = new Map<string, string[]>();
+    for (const e of this.db.prepare("SELECT DISTINCT fact_id,ref FROM fact_evidence WHERE fact_id IN (SELECT value FROM json_each(?))").iterate(JSON.stringify(ids))) {
+      const list = evidence.get(String(e.fact_id)) ?? [];
+      list.push(String(e.ref));
+      evidence.set(String(e.fact_id), list);
+    }
     const entMap = this.fetchEntityMap(ids);
     const tagMap = this.fetchTagMap(ids);
     return rows.map((row) => ({
@@ -2412,7 +2577,7 @@ export class PaMemory {
       subject: row.subject,
       aspect: row.aspect,
       saidAt: row.said_at,
-      sourceIds: row.source_ids ? (JSON.parse(row.source_ids) as string[]) : [],
+      sourceIds: evidence.get(row.id) ?? [],
     }));
   }
 
@@ -2426,7 +2591,7 @@ export class PaMemory {
       const ph = chunk.map(() => "?").join(",");
       const rows = this.db
         .prepare(
-          `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at, source_ids
+          `SELECT rid, id, text, valid_at, invalid_at, created_at, provenance, inferred, kind, expires_at, archived_at, rescued_count, last_recalled_at, subject, aspect, said_at
            FROM facts WHERE id IN (${ph})`,
         )
         .all(...chunk) as unknown as FactRow[];
@@ -2450,6 +2615,60 @@ export class PaMemory {
     if (this.embCache.delete(factId)) this.embIndex = null;
   }
 
+  private activeEmbeddingRows(model: string) {
+    return this.db.prepare(`SELECT e.fact_id, e.vec FROM fact_embeddings e
+      JOIN facts f ON f.id = e.fact_id
+      WHERE e.model = ? AND f.invalid_at IS NULL AND f.archived_at IS NULL`).iterate(model) as unknown as Iterable<{fact_id:string;vec:Uint8Array}>;
+  }
+
+  private writeCount() {
+    return Number(this.db.prepare("SELECT total_changes() n").get()?.n);
+  }
+
+  // Concurrent queries share one cold scan. A fast timeout must not cancel
+  // an explicit search still using the same index.
+  private async queryEmbeddings(model: string, signal: AbortSignal) {
+    if (this.embCacheLoaded && this.embCacheModel === model) return this.embCache;
+    const revision = this.writeCount();
+    if (this.warming?.model !== model || this.warming.revision !== revision) {
+      const stop = new AbortController();
+      this.warming = { model, revision, readers: 0, stop, ready: this.loadQueryIndex(model,revision,stop.signal) };
+    }
+    const job = this.warming;
+    job.readers++;
+    const cancelled = Promise.withResolvers<never>();
+    const leave = () => cancelled.reject(signal.reason);
+    signal.addEventListener("abort", leave, {once:true});
+    try {
+      return await Promise.race([job.ready, cancelled.promise]);
+    } finally {
+      signal.removeEventListener("abort", leave);
+      if (--job.readers === 0) {
+        if (this.warming === job) this.warming = undefined;
+        job.stop.abort();
+      }
+    }
+  }
+
+  // Publish only complete indexes that are still current after yielding.
+  private async loadQueryIndex(model: string, revision: number, signal: AbortSignal) {
+    const index = new Map<string, Float32Array>();
+    for (const row of this.activeEmbeddingRows(model)) {
+      index.set(row.fact_id, decodeFloat32(row.vec));
+      if (index.size % 512 === 0) {
+        await yieldToLoop();
+        signal.throwIfAborted();
+      }
+    }
+    if (revision === this.writeCount()) {
+      this.embCache = index;
+      this.embIndex = null;
+      this.embCacheModel = model;
+      this.embCacheLoaded = true;
+    }
+    return index;
+  }
+
   private getActiveOrScopedEmbeddings(model: string, scope?: ScopeFilter): Map<string, Float32Array> {
     if (scope?.includeInvalidated || scope?.includeArchived) {
       const rows = this.db
@@ -2467,14 +2686,7 @@ export class PaMemory {
     if (!this.embCacheLoaded || this.embCacheModel !== model) {
       this.embCache.clear();
       this.embIndex = null;
-      const rows = this.db
-        .prepare(
-          `SELECT e.fact_id, e.vec FROM fact_embeddings e
-           JOIN facts f ON f.id = e.fact_id
-           WHERE e.model = ? AND f.invalid_at IS NULL AND f.archived_at IS NULL`,
-        )
-        .all(model) as unknown as Array<{ fact_id: string; vec: Uint8Array }>;
-      for (const r of rows) this.embCache.set(r.fact_id, decodeFloat32(r.vec));
+      for (const r of this.activeEmbeddingRows(model)) this.embCache.set(r.fact_id, decodeFloat32(r.vec));
       this.embCacheModel = model;
       this.embCacheLoaded = true;
     }
@@ -2617,7 +2829,7 @@ export class PaMemory {
       const insFts = this.db.prepare("INSERT INTO raw_episodes_fts (rowid, text) VALUES (?, ?)");
       for (const e of clean) {
         const text = e.text.trim();
-        if (this.matchesNegative(text)) continue;
+        if (this.matchesNegative(text) || this.layers.hidden("L0/"+e.id)) continue;
         const res = ins.run(e.id, e.ts, e.source, e.trust ?? "user", text);
         if (res.changes > 0) {
           insFts.run(Number(res.lastInsertRowid), text);

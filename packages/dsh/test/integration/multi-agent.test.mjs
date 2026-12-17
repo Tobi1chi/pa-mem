@@ -44,7 +44,7 @@ test("DSH keeps main-session steers and Dreaming reads proactive IM followed by 
   mkdirSync(join(profile, "node_modules/@pa-mem"));
   mkdirSync(workspace);
   symlinkSync(packageDir, bundle);
-  const peers = join(packageDir, "../../node_modules/@deepseek-ai");
+  const peers = join(process.env.PA_TEST_DSH_NODE_MODULES ?? join(packageDir, "../../node_modules"), "@deepseek-ai");
   symlinkSync(peers, join(profile, "node_modules/@deepseek-ai"));
   writeFileSync(join(driver, "plugin.mjs"), readFileSync(new URL("./driver.mjs", import.meta.url)));
   writeFileSync(join(driver, "package.json"), JSON.stringify({ name: "pa-mem-smoke", dsh: { bundle: { patch: "./cordis.patch.yml" } } }));
@@ -197,7 +197,8 @@ test("DSH keeps main-session steers and Dreaming reads proactive IM followed by 
   await waitFor(idle, "main to finish processing the subagent result");
 
   using db = new DatabaseSync(dbPath, { readOnly: true });
-  const notes = db.prepare("SELECT session_id, text FROM staging_notes ORDER BY id").all().map(r => [r.session_id, r.text]);
+  assert.equal(db.prepare("SELECT count(*) n FROM staging_notes").get().n, 0);
+  const notes = db.prepare("SELECT source, text FROM raw_episodes WHERE author='user' ORDER BY rowid").all().map(r => [r.source, r.text]);
   const raw = () => readdirSync(dayLog).filter(file => file.endsWith(".jsonl")).sort()
     .flatMap(file => jsonLines(join(dayLog, file)));
   const entries = raw();
@@ -226,7 +227,10 @@ test("DSH keeps main-session steers and Dreaming reads proactive IM followed by 
   }
   await dream();
   const before = stageOne.length;
-  assert.equal(before, 1);
+  // The standalone evaluator retries an empty extraction once for >=60 user characters.
+  assert.equal(before, 2);
+  assert.deepEqual(stageOne[1], stageOne[0]);
+  assert.deepEqual(stageOne[0].conversation.filter(row => row.role === "user").map(row => row.text), expected);
   const mainTurns = () => jsonLines(turns).filter(e => e.sessionId === "pa-main").length;
   async function turn(text, path) {
     const count = mainTurns();

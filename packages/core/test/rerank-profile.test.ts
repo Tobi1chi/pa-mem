@@ -14,15 +14,15 @@ describe("rerank profiles", () => {
     assert.equal(mapRerankScore(0.37, { a: 1, b: 0 }), 0.37);
     const p = { a: 0.3, b: 1.2 };
     const xs = [1e-5, 1e-3, 0.02, 0.5, 0.98].map((s) => mapRerankScore(s, p));
-    for (let i = 1; i < xs.length; i++) assert.ok(xs[i]! > xs[i - 1]!);
-    assert.ok(xs[1]! > 0.1);
+    for (let i = 1; i < xs.length; i++) assert.ok(xs[i] > xs[i - 1]);
+    assert.ok(xs[1] > 0.1);
   });
 
   it("calibrateReranker keeps indices and maps scores", async () => {
     const r = calibrateReranker(fake("m", [0.001, 0.9]), { a: 0.5, b: 1 });
     const out = await r.rerank("q", ["a", "b"]);
     assert.deepEqual(out.map((x) => x.index), [0, 1]);
-    assert.ok(out[0]!.score > 0.001 && out[0]!.score < out[1]!.score);
+    assert.ok(out[0].score > 0.001 && out[0].score < out[1].score);
   });
 
   it("PaMemory picks the built-in profile, honours explicit ones, and flags unknown models", () => {

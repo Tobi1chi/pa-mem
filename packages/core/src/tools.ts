@@ -61,7 +61,7 @@ export function createMemoryTools(
     name: "memory_deep_search",
     effect: "read",
     description:
-      "Bypass planner gate to deep-search long-term memory, closed/archived history, same-day staging notes, and lossless chronological raw user utterances (for verifying exact rationale, ordering, prior values, or details compressed away in summaries). Use ONLY when <pa-memory-recall> missed needed personal facts or details.",
+      "Search long-term memory, closed/archived history, same-day staging notes, and lossless chronological raw user utterances (for verifying exact rationale, ordering, prior values, or details compressed away in summaries). Use ONLY when <pa-memory-recall> missed needed personal facts or details.",
     parameters: {
       type: "object",
       properties: {

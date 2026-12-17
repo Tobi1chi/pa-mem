@@ -19,8 +19,8 @@ describe("DSH pre-step recall injection", () => {
 
     const hit = await augmentPreStepMessages(mem, [{ source: { kind: "user" }, content: [{ type: "text", text: "老王那个合同啥时候签" }] }]);
     assert.equal(hit.length, 2, "hit must append tagged recall message");
-    assert.equal(hit[1]!.source?.kind, MEMORY_RECALL_SOURCE);
-    assert.ok(hit[1]!.content[0]!.text!.includes("11月30号"));
+    assert.equal(hit[1].source?.kind, MEMORY_RECALL_SOURCE);
+    assert.ok((hit[1].content[0].text ?? assert.fail("Expected hit")).includes("11月30号"));
     mem.close();
   });
 
@@ -56,7 +56,7 @@ describe("DSH pre-step recall injection", () => {
     const out = await augmentPreStepMessages(mem, [{ source: { kind: "user" }, content: [{ type: "text", text: "今天吃宫保鸡丁行吗" }] }]);
     assert.equal(plannerCalled, 1);
     assert.equal(out.length, 2);
-    assert.ok(out[1]!.content[0]!.text!.includes("花生"));
+    assert.ok((out[1].content[0].text ?? assert.fail("Expected out")).includes("花生"));
     mem.close();
   });
 

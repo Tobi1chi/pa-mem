@@ -1,8 +1,9 @@
+import { fail as invariantFailure } from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 9;
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS facts (
@@ -25,8 +26,7 @@ CREATE TABLE IF NOT EXISTS facts (
   subject         TEXT,
   aspect          TEXT,
   fact_key        TEXT,
-  said_at         TEXT,
-  source_ids      TEXT
+  said_at         TEXT
 );
 CREATE INDEX IF NOT EXISTS facts_valid ON facts(invalid_at, created_at);
 
@@ -70,6 +70,16 @@ CREATE TABLE IF NOT EXISTS staging_notes (
 );
 CREATE INDEX IF NOT EXISTS staging_notes_ts ON staging_notes(ts, id);
 
+-- PA's own observations and thoughts, separate from user quotes and fact evidence.
+CREATE TABLE IF NOT EXISTS journal_entries (
+  id        INTEGER PRIMARY KEY,
+  day       TEXT NOT NULL,
+  ts        TEXT NOT NULL,
+  content   TEXT NOT NULL,
+  refs      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS journal_entries_day ON journal_entries(day, id);
+
 -- Persisted daily snapshots & metadata (e.g. frozen entity directory)
 CREATE TABLE IF NOT EXISTS meta_snapshots (
   key         TEXT PRIMARY KEY,
@@ -102,6 +112,8 @@ CREATE TABLE IF NOT EXISTS fact_evidence (
   fact_id TEXT NOT NULL REFERENCES facts(id),
   ref     TEXT NOT NULL,
   quote   TEXT NOT NULL,
+  start_pos INTEGER NOT NULL DEFAULT 0,
+  end_pos INTEGER NOT NULL DEFAULT 0,
   at      TEXT NOT NULL,
   PRIMARY KEY (fact_id, ref, quote, at)
 );
@@ -125,6 +137,13 @@ CREATE TABLE IF NOT EXISTS raw_episodes (
   id      TEXT NOT NULL UNIQUE,
   ts      TEXT NOT NULL,
   source  TEXT NOT NULL,
+  author TEXT NOT NULL DEFAULT 'user',
+  outcome TEXT NOT NULL DEFAULT 'observed',
+  result_ref TEXT,
+  saved_result TEXT,
+  scope TEXT NOT NULL DEFAULT 'private',
+  origin TEXT,
+  daylog TEXT,
   trust   TEXT NOT NULL DEFAULT 'user',
   text    TEXT NOT NULL
 );
@@ -137,24 +156,52 @@ export function openMemoryDb(dbPath: string): DatabaseSync {
     mkdirSync(dirname(dbPath), { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
+  const version = (db.prepare("PRAGMA user_version").get() ?? invariantFailure("Expected db.prepare")).user_version;
+  if (version !== SCHEMA_VERSION && (version !== 0 || db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1").get())) {
+    db.close();
+    throw new Error("旧记忆库不能直接打开。保留旧目录，指定新的 PA_RUN 后运行 bin/pa memory-init。");
+  }
   if (dbPath !== ":memory:") {
     db.exec("PRAGMA journal_mode = WAL");
     db.exec("PRAGMA synchronous = NORMAL");
     db.exec("PRAGMA busy_timeout = 5000");
   }
+  db.exec("PRAGMA foreign_keys=ON");
   db.exec(DDL);
 
-  // Safe migration for existing v1/v2 SQLite files missing newer columns
-  const cols = new Set(
-    (db.prepare("PRAGMA table_info(facts)").all() as unknown as Array<{ name: string }>).map((c) => c.name),
-  );
-  if (!cols.has("kind")) db.exec("ALTER TABLE facts ADD COLUMN kind TEXT NOT NULL DEFAULT 'fact'");
-  if (!cols.has("expires_at")) db.exec("ALTER TABLE facts ADD COLUMN expires_at TEXT");
-  if (!cols.has("archived_at")) db.exec("ALTER TABLE facts ADD COLUMN archived_at TEXT");
-  if (!cols.has("rescued_count")) db.exec("ALTER TABLE facts ADD COLUMN rescued_count INTEGER NOT NULL DEFAULT 0");
-  if (!cols.has("last_recalled_at")) db.exec("ALTER TABLE facts ADD COLUMN last_recalled_at TEXT");
-  // v4: what the fact is about (subject + aspect → fact_key, the identity a later version replaces) and when it was said
-  for (const c of ["subject", "aspect", "fact_key", "said_at", "source_ids"]) if (!cols.has(c)) db.exec(`ALTER TABLE facts ADD COLUMN ${c} TEXT`);
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS evidence_reverse ON fact_evidence(ref,fact_id);
+    CREATE INDEX IF NOT EXISTS facts_order ON facts(valid_at DESC,id);
+    CREATE INDEX IF NOT EXISTS facts_revisions ON facts(invalidated_by);
+    CREATE INDEX IF NOT EXISTS raw_order ON raw_episodes(ts DESC,id);
+    CREATE INDEX IF NOT EXISTS raw_source ON raw_episodes(source,ts DESC,id);
+    CREATE INDEX IF NOT EXISTS raw_origin ON raw_episodes(origin);
+    CREATE TABLE IF NOT EXISTS episode_logs(id TEXT, ref TEXT, PRIMARY KEY(id,ref));
+    CREATE INDEX IF NOT EXISTS log_episodes ON episode_logs(ref,id);
+    CREATE TABLE IF NOT EXISTS reply_sources(
+      reply TEXT REFERENCES raw_episodes(id) ON DELETE CASCADE, ref TEXT NOT NULL, at TEXT NOT NULL,
+      PRIMARY KEY(reply,ref,at));
+    CREATE INDEX IF NOT EXISTS reply_sources_by_ref ON reply_sources(ref,at);
+    CREATE INDEX IF NOT EXISTS raw_daylog ON raw_episodes(daylog);
+    CREATE TABLE IF NOT EXISTS documents(doc TEXT PRIMARY KEY,revision INTEGER NOT NULL DEFAULT 0);
+    INSERT OR IGNORE INTO documents(doc) VALUES ('user'),('self'),('revocation');
+    CREATE TABLE IF NOT EXISTS understandings(
+      doc TEXT NOT NULL CHECK(doc IN ('user','self')), id TEXT NOT NULL, revision INTEGER NOT NULL,
+      title TEXT NOT NULL, content TEXT NOT NULL, section TEXT NOT NULL, position INTEGER NOT NULL,
+      status TEXT NOT NULL, at TEXT NOT NULL, PRIMARY KEY(doc,id,revision));
+    CREATE UNIQUE INDEX IF NOT EXISTS current_entry ON understandings(doc,id) WHERE status='active';
+    CREATE TABLE IF NOT EXISTS supports(
+      doc TEXT NOT NULL,id TEXT NOT NULL,revision INTEGER NOT NULL,fact_id TEXT NOT NULL REFERENCES facts(id),
+      PRIMARY KEY(doc,id,revision,fact_id), FOREIGN KEY(doc,id,revision) REFERENCES understandings(doc,id,revision) ON DELETE CASCADE);
+    CREATE INDEX IF NOT EXISTS supports_reverse ON supports(fact_id,doc,id,revision);
+    CREATE TABLE IF NOT EXISTS tombstones(ref TEXT PRIMARY KEY,at TEXT NOT NULL);
+
+    CREATE TABLE IF NOT EXISTS cycles(
+      batch TEXT UNIQUE NOT NULL, boundary INTEGER NOT NULL, end_time INTEGER NOT NULL,
+      journal_end INTEGER NOT NULL, snapshot TEXT NOT NULL, created_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS journal_requests(id TEXT PRIMARY KEY,entry INTEGER NOT NULL REFERENCES journal_entries(id));
+    CREATE TABLE IF NOT EXISTS dream_versions(date TEXT PRIMARY KEY,versions TEXT NOT NULL);
+  `);
   db.exec("CREATE INDEX IF NOT EXISTS facts_active ON facts(invalid_at, archived_at, created_at)");
   db.exec("CREATE INDEX IF NOT EXISTS facts_key ON facts(fact_key, invalid_at)");
   db.exec(`

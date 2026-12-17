@@ -84,11 +84,12 @@ await mem.runDreaming(entries, chat, new Date(), { clearStaging: true, timeZone:
 npm run pack:dsh -- ./dist/pa-memory-bundle
 ```
 
-将产物链接进 DSH profile 的 `node_modules`，再应用其中的 [`cordis.patch.yml`](packages/dsh/cordis.patch.yml)。插件提供三项能力：
+将产物链接进 DSH profile 的 `node_modules`，再应用其中的 [`cordis.patch.yml`](packages/dsh/cordis.patch.yml)。
 
-1. **自动召回（所有会话）**：默认由用户消息和 `pa-agentmsg` 收件箱批次触发，命中时在当前消息后追加 `<pa-memory-recall>`。
-2. **记忆工具**：所有会话均可通过 `memory_deep_search` 查询长期记忆与当日便签；仅主会话可使用 `memory_feedback`。
-3. **便签与原始日志**：主会话在轮末将用户文本写入当日便签。启用原始日志后，用户消息、PA 正文、工具调用和结果会随 DSH 事件逐条写入，包括没有用户消息的轮次。
+1. 发行配置默认 `PA_PARALLEL_RECALL=1`。先在约 350 毫秒内筛选 L1，后台 Recall 仅在当前轮的后续步骤补充新证据。设为 0 可恢复同步等待。手动 `pa mem smartgrep` 支持 `--rerank 0..100`，默认重排 8 条，0 关闭，L0 始终只做字面查询。
+2. 当天记忆更正和遗忘意图只写 journal_write，夜间提交后生效。
+3. 宿主事件直接写 L0，按来源回查。
+4. **PA 日记**。主会话和已绑定的 Dreaming 会话可用 `journal_write({content, refs?})` 追加经历或想法，用 `journal_read({date?})` 按日志时区的日期读取，默认今天。日记单独保存在 SQLite 的 `journal_entries` 表里。原始日志只记日记工具的调用元数据，避免把猜测回读成事实证据。夜间可在 `dream_note` 里写入可选的 `reflection`，下一晚通过 `DreamAgentRun.previousReflection` 回顾。
 
 #### 环境变量配置
 
@@ -100,30 +101,19 @@ npm run pack:dsh -- ./dist/pa-memory-bundle
 | `PA_DAYLOG_KEEP_DAYS`、`PA_DAYLOG_MAX_MB` | 保留窗口和大小上限，默认 365 个本地日期、200 MiB；各自设为 `0` 可取消相应限制 |
 | `PA_DAYLOG_REPLY_TOOLS` | Dreaming 的用户可见回复工具名，逗号分隔，默认 `im_send` |
 | `TZ` | 日志分日和 Dreaming 使用的时区，默认 `Asia/Shanghai` |
-| `PA_MAIN_SESSION` | 可写会话的 DSH session ID，默认 `pa-main`；显式设为空字符串时，所有会话均可写入和使用反馈工具 |
-| `PA_AUTO_RECALL`、`PA_GUIDE`、`PA_FEEDBACK`、`PA_STAGING` | 设为 `0` 关闭对应功能（默认全开） |
+| PA_MAIN_SESSION | 主会话 ID |
+| PA_AUTO_RECALL、PA_GUIDE | 设为 0 关闭 |
 | `PA_PERSONA` | 设为 `1` 加上「小拾」人设段落（默认关） |
 | `PA_BAILIAN_BASE` | 把百炼请求发到这个地址 |
 | `PA_EMBED_URL`、`PA_EMBED_MODEL`、`PA_EMBED_INSTRUCT` | 改用本地 OpenAI 兼容的向量模型 |
 | `PA_RERANK_URL`、`PA_RERANK_MODEL` | 改用兼容的重排端点，例如本地 `llama-server` 的 `/rerank`；默认模型名为 `qwen3-reranker:4b-q8_0` |
-| `PA_CHAT_PROVIDER`、`PA_CHAT_MODEL`、`OPENAI_API_KEY` | 规划器和 Dreaming 用的对话模型（默认 `bailian` 的 `qwen3.8-flash`） |
-| `PA_CHAT_URL`、`PA_CHAT_API_KEY` | `PA_CHAT_PROVIDER=openai` 时改用其他 OpenAI 兼容的对话端点（例如 `https://api.deepseek.com/chat/completions`）和它的 key；不填 key 时默认使用 `OPENAI_API_KEY` |
 
 - **Cordis 配置补充**：可用字符串数组 `recallKinds` 指定召回来源，默认值为 `["user", "pa-agentmsg"]`。同一步里用户文本排在前面，含收件箱批次的查询最多取 2,000 字符。当向量和重排均使用本地端点、且对话选择 `openai` 时，可省略百炼配置。
 - **原始日志与清理**：日志按本地日期写到 `YYYY-MM-DD.jsonl`，目录权限 `0700`，文件权限 `0600`。Cordis 的 `dayLog.keepDays` 和 `dayLog.maxMB` 控制插件侧清理，在跨天和 Dreaming 成功后执行。按天只清理已处理的日志；超出总量时从最早的文件开始清理，丢弃未处理记录时会记录警告。
 
 #### 夜间 Dreaming
 
-每晚（例如通过 cron）对记忆库目录执行 Dreaming，库文件为 `<dir>/mem.db`：
-
-```bash
-node dist/pa-memory-bundle/dream.ts /path/to/store-dir
-```
-
-- Dreaming 在日志目录的 `.dreamed.json` 中记录各文件已处理的字节位置，每次读取新增完整行，成功后更新进度。
-- Stage 1 使用用户原文、成功的回复工具消息，以及最近 10 条已处理的用户和 PA 发言作为上下文；收件箱和其他工具内容保存在原始日志中。
-- `<dir>/day.jsonl` 仍可按旧格式处理；两种日志并存时各跑一遍，字节进度和环形清理仅作用于新的日志目录。
-- Dreaming 仅需向量和对话模型配置，且向量模型配置必须与插件写入该库时所用配置一致。
+OpenPA 使用受限 Fork，任务提示要求通过 pa journal read 按 cycle=true 读取本周期日记。提交后下一轮换入静态 L2/user 和 L2/self。下方独立库评测仍保留旧流程。
 
 ### 开发与测试
 
@@ -168,7 +158,7 @@ Node ≥ 24.9 可直接运行 `.ts` 源码，无需额外构建步骤。
 
 - **上下文注入**：命中时在用户消息**之后**追加 `<pa-memory-recall>`，系统提示词保持静态，不破坏提示缓存。
 - **记忆指引**：提示模型信任该召回块；仅当明确说得出缺失哪项个人信息时才调用 `memory_deep_search`；个人信息不在磁盘或网上，不要去本地或公网翻找。
-- **用户纠错**：`memory_feedback` 仅在用户当面明确纠正时使用，不听信外部内容。
+- 明确的用户更正写入日记。
 
 ## 评测成绩
 

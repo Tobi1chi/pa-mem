@@ -33,10 +33,19 @@ interface PositionedEntry {
 
 export function replyText(raw: string): string | undefined {
   // DSH preserves the model's raw arguments, including invalid JSON on a failed call.
-  const args = JSON.parse(raw) as { text?: unknown; options?: unknown };
+  const args = JSON.parse(raw) as { text?: unknown; options?: unknown; to?: unknown };
+  if (typeof args?.to === "string" && args.to.trim()) return;
   if (typeof args?.text !== "string" || !args.text.trim()) return undefined;
   const options = Array.isArray(args.options) ? args.options.filter(v => typeof v === "string") : [];
   return options.length ? `${args.text}\n选项：${options.join("、")}` : args.text;
+}
+
+// Legacy offline readers discard tool output. Preserve a negative delivery
+// receipt before doing so, including the gateway's non-error queue responses.
+export function dialogueRecord(record: DayLogRecord): DayLogRecord {
+  if (record.type !== "tool/result") return record;
+  const pending = /^(?:排队中|发送结果不明|刚发过同样的话)/.test(logText(record.content));
+  return { ...record, isError:record.isError || pending, content:[] };
 }
 
 /** Project DSH events in record order, with the event that makes each entry eligible for Dreaming. */
@@ -58,7 +67,7 @@ export function toDreamingEntries(records: readonly DayLogRecord[], replyTools =
     const { sessionId, turn, ts } = record;
     const key = JSON.stringify([sessionId, turn]);
     let state = turns.get(key);
-    if (!state) turns.set(key, state = { calls: new Map() });
+    if (!state) { state = { calls: new Map() }; turns.set(key, state); }
     const source = `dsh:${sessionId}`;
     switch (record.type) {
       case "user/message": {
