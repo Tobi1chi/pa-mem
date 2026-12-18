@@ -274,6 +274,12 @@ export class Layers {
     this.db.prepare("INSERT OR IGNORE INTO meta_snapshots VALUES(?, 'done', ?)").run("published:"+date,new Date().toISOString());
   }
   private cached?: Cycle;
+  // Only cold start can replace a previously read empty snapshot before the first night.
+  initializePriors(edits: Edit[]) {
+    const versions = this.apply(edits);
+    this.cached = undefined;
+    return versions;
+  }
   cycle(): Cycle {
     const row = this.db.prepare("SELECT batch FROM cycles ORDER BY rowid DESC LIMIT 1").get();
     const batch = String(row?.batch ?? "");

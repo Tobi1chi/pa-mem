@@ -1,6 +1,7 @@
 import { fail as invariantFailure } from "node:assert/strict";
 import { Layers, attributable, type Doc, type Edit, type Versions, type CycleCut, type Exclusion } from "./layers.ts";
 import { queryMemory } from "./query.ts";
+import { preparePriors, type MemoryPriors } from "./priors.ts";
 /**
  * Core PaMemory engine:
  * - Single-file dual-temporal SQLite store (facts + entities + tags + FTS5 + Float32 embeddings + staging_notes)
@@ -335,6 +336,41 @@ export class PaMemory {
   close(): void {
     this.warming?.stop.abort();
     this.db.close();
+  }
+
+  importPriors(pack: MemoryPriors) {
+    const now = new Date().toISOString();
+    const { records, facts, edits } = preparePriors(pack, now);
+    return tx(this.db, () => {
+      const occupied = ["cycles","journal_entries","tombstones","negatives","staging_notes","understandings","dream_notes","dreaming_runs"]
+        .some(table => this.db.prepare(`SELECT 1 FROM ${table} LIMIT 1`).get());
+      if (occupied || this.hasExperience() || Object.values(this.layers.versions()).some(Boolean))
+        throw new Error("先验只能导入全新空库，请选择新的 PA_RUN");
+      const refs = new Map<string,string>();
+      for (const [alias, r] of records) {
+        const author = r.kind === "user" ? "user" : "external";
+        const ref = this.layers.observe({ source: `prior-${r.kind}`, event: r.id, origin: r.origin,
+          at: r.at, text: r.text, author, trust: author, outcome: "imported" });
+        if (!ref) throw new Error(`未能导入 ${alias}`);
+        refs.set(alias, ref);
+      }
+      const insert = this.db.prepare("INSERT INTO fact_evidence(fact_id,ref,quote,at,start_pos,end_pos) VALUES(?,?,?,?,?,?)");
+      for (const f of facts) {
+        const trust = f.evidence.every(e => e.record.kind === "user") ? "user" : "external";
+        this.insertFactRowTx({ id: f.id, text: f.text, validAt: now, createdAt: now, invalidAt: null,
+          provenance: { source: "prior", trust, ref: refs.get(f.evidence[0].ref) },
+          inferred: 0, supersedes: [], runId: null, kind: "fact", expiresAt: null, archivedAt: null, entities: [], tags: [] });
+        for (const e of f.evidence) {
+          const start = e.record.text.indexOf(e.quote);
+          const ref = refs.get(e.ref) ?? invariantFailure("Missing prior source");
+          insert.run(f.id, ref.slice(3), e.quote, e.record.at, start, start + e.quote.length);
+        }
+      }
+      const versions = this.layers.initializePriors(edits);
+      const entries = [...this.layers.entries("user"), ...this.layers.entries("self")];
+      return { L0: records.size, L1: facts.length, L2: { user: entries.filter(e => e.doc === "user").length,
+        self: entries.filter(e => e.doc === "self").length }, versions, budget: this.layers.budget(entries) };
+    });
   }
 
   addFact(input: NewFactInput): MemoryFact {

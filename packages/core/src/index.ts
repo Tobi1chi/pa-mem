@@ -10,3 +10,4 @@ export * from "./tools.ts";
 
 export { memoryHelp } from "./query.ts";
 export * from "./layers.ts";
+export type { MemoryPriors } from "./priors.ts";
