@@ -58,7 +58,9 @@ export function parallelRecall(ctx: Context, mem: PaMemory, deep: ReturnType<typ
     let immediate: string[] = [];
     if (text && !isTrivialQuery(text) && state.key !== key) {
       state.key = key;
-      const deadline = AbortSignal.any([signal, state.abort.signal, AbortSignal.timeout(350)]);
+      // Stop waiting at 350 ms, but let a slow rank finish for this turn's next step.
+      const budget = AbortSignal.timeout(350);
+      const deadline = AbortSignal.any([signal, state.abort.signal, AbortSignal.timeout(2000)]);
       let seed: MemoryFact[] = [];
       const search = async () => {
         const hits = await mem.query(["smartgrep", "--in", "L1", "--limit", "5", "--rerank", "0", "--", text], deadline, false);
@@ -72,14 +74,26 @@ export function parallelRecall(ctx: Context, mem: PaMemory, deep: ReturnType<typ
         // No relevance judge: only an exact phrase is suitable for automatic injection.
         return seed.filter(f=>f.text.includes(text)).map(f=>f.id);
       };
-      try {
-        const timeout = new Promise<never>((_, reject) =>
-          deadline.addEventListener("abort", () => reject(deadline.reason), {once:true}));
-        immediate = await Promise.race([search(), timeout]);
-        if (performance.now()-start > 350) immediate = [];
+      const lookup = search().catch(() => null);
+      const cutoff = AbortSignal.any([budget, deadline]);
+      const timeout = new Promise<undefined>(resolve => {
+        if (cutoff.aborted) resolve(undefined);
+        else cutoff.addEventListener("abort", () => resolve(undefined), {once:true});
+      });
+      const result = await Promise.race([lookup, timeout]);
+      if (deadline.aborted || result === null) {
+        log("recall.fast", deadline.aborted ? "cancelled" : "unavailable", 0);
+      } else if (!result || performance.now()-start > 350) {
+        log("recall.fast", "deadline", 0);
+        const late = lookup.then(ids => {
+          if (deadline.aborted || turns.get(sessionId) !== state) return;
+          if (ids) state.ready.push(...ids);
+          log("recall.late", ids ? "available" : "unavailable", ids?.length ?? 0);
+        }).finally(() => pending.delete(late));
+        pending.add(late);
+      } else {
+        immediate = result;
         log("recall.fast","done",immediate.length);
-      } catch {
-        log("recall.fast", deadline.aborted ? "deadline" : "unavailable",0);
       }
       if (signal.aborted || state.abort.signal.aborted || turns.get(sessionId) !== state) return [];
       if (owner && mem.hasExperience() && ctx.tools.get("memory_deep_search",parent)) {

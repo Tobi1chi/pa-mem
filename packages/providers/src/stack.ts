@@ -55,7 +55,9 @@ function bailianKey(o: MemoryStackOptions, service: string): string {
 
 function createEmbedder(o: MemoryStackOptions): EmbedderPort {
   return o.embedUrl
-    ? createBailianEmbedder({ apiKey: "local", model: o.embedModel ?? "qwen3-embedding:0.6b-q8_0", endpoint: o.embedUrl, queryInstruct: o.embedInstruct || undefined })
+    ? createBailianEmbedder({ apiKey: "local", model: o.embedModel ?? "qwen3-embedding:0.6b-q8_0",
+      dimensions: o.embedModel === "gte-small-zh-int8" ? 512 : undefined,
+      endpoint: o.embedUrl, queryInstruct: o.embedInstruct || undefined })
     : createBailianEmbedder({ apiKey: bailianKey(o, "向量模型"), model: "text-embedding-v4", dimensions: 1024, endpoint: bailianEndpoint(o, "/compatible-mode/v1/embeddings") });
 }
 
