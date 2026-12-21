@@ -24,7 +24,7 @@ const MAX_GRAMS = 32;
 /** Short acknowledgements / pure chitchat that should never trigger memory recall or remote API calls. */
 const TRIVIAL_EXACT = new Set([
   "a", "b", "c", "d", "ok", "okay", "yes", "no", "hi", "hello", "thanks", "thx",
-  "好", "好的", "行", "行吧", "嗯", "嗯嗯", "哦", "哦哦", "哈哈", "哈哈哈",
+  "你好", "好", "好的", "行", "行吧", "嗯", "嗯嗯", "哦", "哦哦", "哈哈", "哈哈哈",
   "可以", "没问题", "知道了", "收到", "先这样", "算了", "继续",
   "继续吧", "挺对", "挺好", "早安", "晚安", "谢谢", "拜拜",
   "a吧", "b吧", "c吧", "选a", "选b", "好吧", "行啊", "懂了", "明白了",

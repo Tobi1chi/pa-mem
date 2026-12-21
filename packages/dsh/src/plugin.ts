@@ -124,7 +124,8 @@ function logRecord(sessionId: string, event: SessionEvent, userTurn: number, jou
     case "user/message": {
       const { id, content } = event.data;
       const kind: string = event.data.source.kind;
-      if (kind === recallSource || kind === MEMORY_RECALL_SOURCE) return;
+      if (kind === recallSource || kind === MEMORY_RECALL_SOURCE ||
+          (kind === "pa-fork-result" && (event.data.source as { role?: string }).role === "recall")) return;
       return { type: event.type, sessionId, turn: userTurn, ts, id, source: { kind }, content: logBlocks(content) };
     }
     case "assistant/message": {
@@ -173,6 +174,10 @@ export function apply(ctx: Context, config: Config): void {
   }) : undefined;
   ctx.effect(() => async () => { await night?.close(); mem.close(); });
   const forkInfo = (agent: Agent) => (ctx.get("paFork" as never) as { info(a: Agent): { rootId: string; role: string } | undefined } | undefined)?.info(agent);
+  const ownsSession = (agent?: AgentContext["agent"]) => !!agent && (
+    agent.session.id === (config.mainSessionId || "pa-main") ||
+    !!(ctx.get("paFork" as never) as { isInherited?(a:Agent): boolean } | undefined)?.isInherited?.(agent as Agent)
+  );
   type Cycle = ReturnType<typeof mem.layers.cycle>;
   const branches = new WeakMap<Agent,Cycle>();
   const running = new WeakMap<object,Cycle>();
@@ -257,6 +262,39 @@ export function apply(ctx: Context, config: Config): void {
       return {batch:cycle.batch,text:cycle.text,boundary};
     },
   });
+  const recallReads = new WeakMap<Agent, Set<string>>();
+  async function queryReadOnly(argv: string[], signal: AbortSignal, agent: Agent) {
+    const session = night?.session(agent.session.id);
+    if (!ownsSession(agent) && !session) throw new Error("未授权的记忆查询");
+    if (!ctx.tools.get?.("memory_deep_search", agent)) throw new Error("当前会话无记忆查询权限");
+    const result = await mem.query(argv,signal,true);
+    const gateway = ctx.get("paSense" as never) as {list(): Promise<{id:string;status:string}[]>} | undefined;
+    const dataRows = result.data as {items?: unknown[]; item?: unknown};
+    const external = (dataRows.items ?? [dataRows.item]).filter(Boolean) as {source?:string;availability?:string;ref?:string}[];
+    if (external.some(r=>/^(pa-)?sense:/.test(r.source ?? ""))) {
+      const live = await gateway?.list();
+      for (const r of external) if (/^(pa-)?sense:/.test(r.source ?? "")) {
+        const match = live?.find(item=>item.id === r.source?.split(":")[1]);
+        r.availability = match?.status ?? "unavailable";
+      }
+    }
+    signal.throwIfAborted();
+    if (external.some(r=> "ref" in r && typeof r.ref==="string" && mem.layers.hidden(r.ref))) throw new Error("查询来源不可用");
+    if (session) {
+      const data = result.data as {items?: unknown[]; item?: unknown};
+      const sources = (data.items ?? [data.item]).filter(Boolean) as {ref:string;at:string;excerpt:string;trust:"user"|"external"|"system";source:string;consulted?:string[]}[];
+      if (ctx.tools.get?.("source_read",agent)) for (const row of sources) {
+        if (row.source !== "delivered" || !row.ref?.startsWith("L0/")) continue;
+        const links = mem.layers.consulted(row.ref);
+        if (links.length) row.consulted = links;
+      }
+      session.recordToolResult({tool:"mem",text:"",sources:sources.filter(r=>r.ref?.startsWith("L0/") && r.excerpt)
+        .map(r=>({ref:r.ref,at:r.at,text:r.excerpt,trust:r.trust}))});
+    }
+    for (const item of external) if (item.ref) recallReads.get(agent)?.add(item.ref);
+    return result;
+  }
+
   ctx.provide("paMemoryCommands" as never, {
     routes: { memory_deep_search:"mem deep",journal_read:"journal read",journal_write:"journal write", memory_save_result:"mem save-result" },
     dreamRoutes: {daylog_overview:"daylog overview",daylog_turn:"daylog turn",daylog_result:"daylog result",history_search:"daylog search",
@@ -264,46 +302,12 @@ export function apply(ctx: Context, config: Config): void {
       memory_propose:"dream propose",dream_note:"dream note",dream_finish:"dream finish"},
     nativeChanges: { memory_feedback:"原 memory_feedback 已移除。用 journal_write 记录更正和遗忘意图，夜间生效。详见当前工具定义。" },
     changes: { memory_feedback:"删除即时修改入口。用 pa journal write 记录自然语言意图与 refs，待夜间整理。详见 pa journal write --help。",
-      "memory_save_result":"pa mem save-result 仅保存主会话中经批准的结果片段，详见 pa mem save-result --help。",
+      "memory_save_result":"pa mem save-result 仅保存本会话中经批准的结果片段，详见 pa mem save-result --help。",
       "mem/smartgrep":"pa mem smartgrep 查询词作为首个参数，--instruct 指定检索意图，--rerank 设置重排条数，默认 8，0 关闭。详见 pa mem smartgrep --help。",
       "mem/refs":"facts 和 episodes 改用 L1 和 L0，用 pa mem refs 逐层追溯。详见 pa mem refs --help。" },
     help: memoryHelp,
     guide: config.guide ? "个人经历只从授权记忆获取。已有资料足够时直接回答，证据不足时按需查证。区分用户主张、忆灵推断与实际观测。" : "",
-    async query(argv: string[], signal: AbortSignal, agent: Agent) {
-      const session = night?.session(agent.session.id);
-      const fork = ctx.get("paFork" as never) as { info(agent: Agent): {role:string; rootId:string} | undefined; canRecall?(a:Agent):boolean } | undefined;
-      const branch = fork?.info(agent);
-      const main = agent.session.id === config.mainSessionId;
-      const rooted = branch?.rootId === config.mainSessionId;
-      if ((branch?.role === "heartbeat" || branch?.role === "recall") && !fork?.canRecall?.(agent)) throw new Error("父会话无记忆查询权限");
-      if (!main && !session && !rooted) throw new Error("未授权的记忆查询");
-      const result = await mem.query(argv,signal,main || !!session || (branch?.role === "recall" && rooted));
-      const gateway = ctx.get("paSense" as never) as {list(): Promise<{id:string;status:string}[]>} | undefined;
-      const dataRows = result.data as {items?: unknown[]; item?: unknown};
-      const external = (dataRows.items ?? [dataRows.item]).filter(Boolean) as {source?:string;availability?:string}[];
-      if (external.some(r=>/^(pa-)?sense:/.test(r.source ?? ""))) {
-        const live = await gateway?.list();
-        for (const r of external) if (/^(pa-)?sense:/.test(r.source ?? "")) {
-          const match = live?.find(item=>item.id === r.source?.split(":")[1]);
-          r.availability = match?.status ?? "unavailable";
-        }
-      }
-      signal.throwIfAborted();
-      if (external.some(r=> "ref" in r && typeof r.ref==="string" && mem.layers.hidden(r.ref))) throw new Error("查询来源不可用");
-      if (session) {
-        const data = result.data as {items?: unknown[]; item?: unknown};
-        const sources = (data.items ?? [data.item]).filter(Boolean) as {ref:string;at:string;excerpt:string;trust:"user"|"external"|"system";source:string;consulted?:string[]}[];
-        if (ctx.tools.get?.("source_read",agent)) for (const row of sources) {
-          if (row.source !== "delivered" || !row.ref?.startsWith("L0/")) continue;
-          const links = mem.layers.consulted(row.ref);
-          if (links.length) row.consulted = links;
-        }
-        session.recordToolResult({tool:"mem",text:"",sources:sources.filter(r=>r.ref?.startsWith("L0/") && r.excerpt)
-          .map(r=>({ref:r.ref,at:r.at,text:r.excerpt,trust:r.trust}))});
-      }
-      return result;
-    },
-    finished: (agent: { session: { id: string } }) => night?.session(agent.session.id)?.finished ?? true,
+    finished: (agent: { session: { id: string } }) => night?.session(agent.session.id)?.finished ?? false,
     observe: (agent: { session: { id: string } }, tool: string, text: string) => night?.session(agent.session.id)?.record(tool, text),
   } as never);
   const dreamChild = (agent: AgentContext["agent"]) =>
@@ -343,7 +347,7 @@ export function apply(ctx: Context, config: Config): void {
 
   const canWrite = (sessionId?: string) => config.mainSessionId === "" || sessionId === config.mainSessionId;
   const canJournal = ({ agent }: AgentContext) =>
-    agent?.session.id === (config.mainSessionId || "pa-main") || !!dreamChild(agent);
+    ownsSession(agent) || !!dreamChild(agent);
   const journalOutput = { schema: { type: "string" }, render: (_: unknown, text: string) => [{ type: "text" as const, text }] } as const;
   const denied = JSON.stringify({ ok: false, error: "此会话不能访问日记。" });
   ctx.tools.register(defineTool({
@@ -375,7 +379,7 @@ export function apply(ctx: Context, config: Config): void {
   ctx.on("tools/pre-execute",async (exec,next)=>{
     const decision=await next();
     if (exec.name !== "memory_save_result" || decision.kind !== "allow") return decision;
-    if (exec.agent?.session.id!==config.mainSessionId) return {kind:"deny",reason:"只能保存主会话本次行动的结果"};
+    if (!ownsSession(exec.agent)) return {kind:"deny",reason:"只能保存本会话的行动结果"};
     return {kind:"ask",reason:"将选中的原始结果片段保存为 L0 证据？请确认未包含凭据或私人数据。"};
   });
   ctx.tools.register(defineTool({
@@ -385,23 +389,28 @@ export function apply(ctx: Context, config: Config): void {
     output:journalOutput,
     async execute({ref,resultRef,quote}:{ref:string;resultRef:string;quote:string},exec:{agent?:Agent}) {
       const agent=exec.agent;
-      if (!agent || agent.session.id!==config.mainSessionId) throw new Error("无权保存结果");
+      if (!agent || !ownsSession(agent)) throw new Error("无权保存结果");
       const result=agent.session.snapshotEvents().findLast(e=>e.type==="tool/result" && e.data.message.id===resultRef);
       if (result?.type!=="tool/result" || !result.data.message.content.some((b:Block)=>b.type==="text" && b.text?.includes(quote))) throw new Error("原始结果不可用或引文不匹配");
       return JSON.stringify(mem.layers.saveResult(ref,resultRef,quote));
     },
-  }),{when:({agent}:AgentContext)=>agent?.session.id===config.mainSessionId});
+  }),{when:({agent}:AgentContext)=>ownsSession(agent)});
   ctx.tools.register(defineTool({
-    name: "memory_deep_search", description: "在获准的 L1 和 L0 查证具体事实和原话。",
+    name: "memory_deep_search", description: "用 query 查证 L1 和 L0。或在 argv 中传入只读 pa mem 的参数，如 [\"ls\",\"L0\",\"--dialogue\"]、[\"read\",\"L2/self\"]。",
     parameters: {
-      query:{type:"string",required:true},subQueries:{type:"array",items:{type:"string"}},
+      argv:{type:"array",items:{type:"string"}},query:{type:"string"},subQueries:{type:"array",items:{type:"string"}},
       includeHistory:{type:"boolean"},includeRaw:{type:"boolean"},limit:{type:"number"},
     },
     output: journalOutput,
-    async execute({query,subQueries=[],includeHistory,includeRaw=true,limit=12}: {
-      query:string;subQueries?:string[];includeHistory?:boolean;includeRaw?:boolean;limit?:number;
+    async execute({argv,query,subQueries=[],includeHistory,includeRaw=true,limit=12}: {
+      argv?:string[];query?:string;subQueries?:string[];includeHistory?:boolean;includeRaw?:boolean;limit?:number;
     },exec: AgentContext & {signal?:AbortSignal}) {
       const signal=exec.signal ?? new AbortController().signal;
+      if (argv) {
+        if (!exec.agent || !Object.hasOwn(memoryHelp, argv[0])) throw Error("仅可查询授权记忆");
+        return JSON.stringify(await queryReadOnly(argv, signal, exec.agent as Agent));
+      }
+      if (!query?.trim()) throw Error("请提供 query 或 argv");
       const found=new Map<string,unknown>();
       for (const q of [query,...subQueries.slice(0,5)]) {
         for (const range of includeRaw ? ["L1","L0"] : ["L1"]) {
@@ -409,10 +418,11 @@ export function apply(ctx: Context, config: Config): void {
           for (const item of (result.data as {items:{ref:string}[]}).items) found.set(item.ref,item);
         }
       }
+      if (exec.agent) for (const ref of [...found.keys()].slice(0,limit)) recallReads.get(exec.agent as Agent)?.add(ref);
       return JSON.stringify([...found.values()].slice(0,limit));
     },
   }));
-  const recall = createRecall(ctx, mem, config.limit);
+  const recall = createRecall(ctx, mem, config.limit, recallReads);
   const fast = config.parallelRecall ? parallelRecall(ctx, mem, recall, reranker, config.limit) : undefined;
   // Run after pa-agentmsg adds its inbox batch, in either plugin load order.
   ctx.on("agent/pre-step", async (payload: AgentContext & { turn?: number; step?: number; signal?: AbortSignal }, next: () => Promise<PreStepDecision>) => {
@@ -431,7 +441,7 @@ export function apply(ctx: Context, config: Config): void {
       const source = message.source as Msg["source"];
       const kind = source?.kind;
       if (kind === "user") hasOwner = true;
-      if (!kind || kind === recallSource || kind === MEMORY_RECALL_SOURCE || !config.recallKinds.includes(kind)) continue;
+      if (!kind || kind === "pa-fork-result" || kind === recallSource || kind === MEMORY_RECALL_SOURCE || !config.recallKinds.includes(kind)) continue;
       if (kind === "pa-agentmsg" && source?.token) continue;
       if (kind === "pa-agentmsg") {
         const inbox = source as { heartbeat?: boolean; messageIds?: string[] };

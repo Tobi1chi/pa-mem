@@ -86,10 +86,10 @@ npm run pack:dsh -- ./dist/pa-memory-bundle
 
 将产物链接进 DSH profile 的 `node_modules`，再应用其中的 [`cordis.patch.yml`](packages/dsh/cordis.patch.yml)。
 
-1. 发行配置默认 `PA_PARALLEL_RECALL=1`。先在约 350 毫秒内筛选 L1，后台 Recall 仅在当前轮的后续步骤补充新证据。设为 0 可恢复同步等待。手动 `pa mem smartgrep` 支持 `--rerank 0..100`，默认重排 8 条，0 关闭，L0 始终只做字面查询。
+1. 发行配置默认 `PA_PARALLEL_RECALL=1`。先在约 350 毫秒内筛选 L1，后台 Recall 默认继承当前周期已提交的完整历史（`PA_RECALL_HISTORY=full`），可显式选 `recent` 对话摘录或 `snapshot` 空历史。接入 Agent Message 后，原请求结束或新消息到达时，已启动的检索继续运行，结果关联原轮次与步骤并静默追加到发起会话。晚到的快查证据和深度回查结果逐项去重、复核权限及可见性。深度回查无新增、失败、超时和未运行分别标明，取消或换日时丢弃失效结果。设 `PA_PARALLEL_RECALL=0` 可恢复同步等待。手动 `pa mem smartgrep` 支持 `--rerank 0..100`，默认重排 8 条，0 关闭，L0 始终只做字面查询。
 2. 当天记忆更正和遗忘意图只写 journal_write，夜间提交后生效。
 3. 宿主事件直接写 L0，按来源回查。
-4. **PA 日记**。主会话和已绑定的 Dreaming 会话可用 `journal_write({content, refs?})` 追加经历或想法，用 `journal_read({date?})` 按日志时区的日期读取，默认今天。日记单独保存在 SQLite 的 `journal_entries` 表里。原始日志只记日记工具的调用元数据，避免把猜测回读成事实证据。夜间可在 `dream_note` 里写入可选的 `reflection`，下一晚通过 `DreamAgentRun.previousReflection` 回顾。
+4. **PA 日记**。主会话与继承该能力的分支可用 `journal_write({content, refs?})` 追加经历或想法，用 `journal_read({date?})` 按日志时区的日期读取，默认今天。日记单独保存在 SQLite 的 `journal_entries` 表里。原始日志只记日记工具的调用元数据，避免把猜测回读成事实证据。夜间可在 `dream_note` 里写入可选的 `reflection`，下一晚通过 `DreamAgentRun.previousReflection` 回顾。
 
 #### 环境变量配置
 
@@ -113,7 +113,7 @@ npm run pack:dsh -- ./dist/pa-memory-bundle
 
 #### 夜间 Dreaming
 
-OpenPA 使用受限 Fork，任务提示要求通过 pa journal read 按 cycle=true 读取本周期日记。提交后下一轮换入静态 L2/user 和 L2/self。下方独立库评测仍保留旧流程。
+Dreaming 继承主 PA 的工作区、工具和审批。夜间事务专用工具只在绑定的整理分支有效。用 `pa journal read` 或原生 `journal_read` 按 `cycle=true` 读取本周期日记。提交后下一轮换入静态 L2/user 和 L2/self。下方独立库评测仍保留旧流程。
 
 ### 开发与测试
 
