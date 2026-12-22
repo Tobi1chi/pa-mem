@@ -450,15 +450,19 @@ export function formatPreviousVersions(previous: MemoryFact[] | undefined, shown
     .map((p) => `    · 此前（${factDate(p)}，已被上条取代）：${sanitizeRecallText(p.text)}`);
 }
 
+export function formatRecallEntry(f: MemoryFact): string {
+  const date = f.id.startsWith("L0/") ? localStamp(f.validAt) : factDate(f);
+  // Quoted source lines stay inside their own item, including nested list markers.
+  const clean = sanitizeRecallText(f.text).replace(/\n(?=- \[L[01]\/)/g, "\n  ");
+  const extPrefix = f.provenance.trust === "external" ? "[外部来源·谨慎采信] " : "";
+  const inferred = f.inferred ? "[推断] " : "";
+  const invSuffix = f.invalidAt ? ` (已失效于 ${f.invalidAt.slice(0, 10)})` : "";
+  return `- [${f.id}] (${date}) ${extPrefix}${inferred}${clean}${invSuffix}`;
+}
+
 export function formatRecallBlock(facts: MemoryFact[], previous: Map<string, MemoryFact[]> = new Map()): string {
   if (facts.length === 0) return "";
   const shown = new Set(facts.map((f) => f.id));
-  const lines = facts.map((f) => {
-    const date = factDate(f);
-    const clean = sanitizeRecallText(f.text);
-    const extPrefix = f.provenance.trust === "external" ? "[外部来源·谨慎采信] " : "";
-    const invSuffix = f.invalidAt ? ` (已失效于 ${f.invalidAt.slice(0, 10)})` : "";
-    return [`- [${f.id}] (${date}) ${extPrefix}${clean}${invSuffix}`, ...formatPreviousVersions(previous.get(f.id), shown)].join("\n");
-  });
-  return `${MEMORY_RECALL_OPEN}\n本轮自动检索到的长期记忆（按相关度排序，可能夹带无关条目，用不上的忽略即可；自然带出，不要说“根据记忆库”）：\n${lines.join("\n")}\n${MEMORY_RECALL_CLOSE}`;
+  const lines = facts.map(f => [formatRecallEntry(f), ...formatPreviousVersions(previous.get(f.id), shown)].join("\n"));
+  return `${MEMORY_RECALL_OPEN}\n${lines.join("\n")}\n${MEMORY_RECALL_CLOSE}`;
 }

@@ -109,7 +109,7 @@ npm run pack:dsh -- ./dist/pa-memory-bundle
 | `PA_RERANK_URL`、`PA_RERANK_MODEL` | 改用兼容的重排端点，例如本地 `llama-server` 的 `/rerank`；默认模型名为 `qwen3-reranker:4b-q8_0` |
 
 - **Cordis 配置补充**：可用字符串数组 `recallKinds` 指定召回来源，默认值为 `["user", "pa-agentmsg"]`。同一步里用户文本排在前面，含收件箱批次的查询最多取 2,000 字符。当向量和重排均使用本地端点、且对话选择 `openai` 时，可省略百炼配置。
-- **原始日志与清理**：日志按本地日期写到 `YYYY-MM-DD.jsonl`，目录权限 `0700`，文件权限 `0600`。Cordis 的 `dayLog.keepDays` 和 `dayLog.maxMB` 控制插件侧清理，在跨天和 Dreaming 成功后执行。按天只清理已处理的日志；超出总量时从最早的文件开始清理，丢弃未处理记录时会记录警告。
+- **原始日志与清理**。插件首个周期追加到 `YYYY-MM-DD.initial.jsonl`，Dreaming 事务提交后才切到新批次的 `YYYY-MM-DD.jsonl`。重启和整理失败继续原文件。目录权限 `0700`，文件权限 `0600`。Cordis 的 `dayLog.keepDays` 和 `dayLog.maxMB` 控制留存，仅将已读完的旧文件移到本地 `.trash/` 并记录原名和回收名。当前周期和未读记录超额时告警，回收站仍占用磁盘。
 
 #### 夜间 Dreaming
 

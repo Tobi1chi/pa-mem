@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempDisposableSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempDisposableSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -188,6 +188,9 @@ test("journal progress follows contiguous returned pages across failure, retry a
     const state = runner.session(day);
     assert.ok(state);
     assert.throws(() => state.readJournal(0), RangeError);
+    const offered = state.readJournal(1);
+    state.record("journal_read", JSON.stringify({ page: offered.page, entries: [] }));
+    assert.equal(state.journalEnd, run.journal.after, "a page number alone cannot acknowledge lost content");
     for (const number of pages) {
       const result = state.readJournal(number);
       assert.equal(result.page, number + "/" + (run.journal.after ? 1 : 2));
@@ -212,4 +215,139 @@ test("journal progress follows contiguous returned pages across failure, retry a
     assert.equal(cycle.versions.user + cycle.versions.self, 0);
     await runner.run(day, async () => assert.fail("duplicate night"));
   }
+});
+
+test("managed logs and journal advance only at commit, resuming across midnight, failed runs and restarts", async t => {
+  const work = mkdtempDisposableSync(join(tmpdir(), "pa-cycle-log-"));
+  const dir = join(work.path, "daylog");
+  const zone = "Asia/Shanghai";
+  const retention = { keepDays: 0, maxMB: 0 };
+  const errors: string[] = [];
+  const open = () => {
+    const memory = new PaMemory({ dbPath: join(work.path, "memory.sqlite") });
+    const runner = createNightlyDream({ memory, dayLogDir: dir, timeZone: zone, retention,
+      replyTools: ["im_send"], timeoutMs: 5000, logError(stage) { errors.push(stage); } });
+    const writer = createDayLogWriter(dir, zone, retention, () => memory.layers.cycle().batch);
+    return {
+      memory, runner, prompts: [],
+      write(turn: number, ts: string, text: string) {
+        return writer({ type: "user/message", sessionId: "pa-main", id: "u" + turn, turn, ts,
+          source: { kind: "user" }, content: [{ type: "text", text }] });
+      },
+      async close() { await runner.close(); memory.close(); },
+    };
+  };
+  let f = open();
+  t.after(async () => { await f.close(); work.remove(); });
+  const logs = () => readdirSync(dir).filter(file => file.endsWith(".jsonl")).sort();
+  const first = "2026-12-01.initial.jsonl";
+  const initial = () => readFileSync(join(dir, first));
+  const readJournal = (id: string) => {
+    const state = f.runner.session(id) ?? assert.fail("missing Dream session");
+    const page = state.readJournal();
+    state.record("journal_read", JSON.stringify(page));
+    return page.entries.map(e => e.content);
+  };
+  const at = "2026-12-01T15:59:00Z";
+  f.write(1, at, "午夜前");
+  const prefix = initial();
+  await f.memory.journalWrite("夜间整理前", [], zone);
+  await f.close();
+  f = open();
+  f.write(2, "2026-12-01T16:01:00Z", "午夜后");
+  assert.deepEqual(logs(), [first]);
+  assert.deepEqual(initial().subarray(0, prefix.length), prefix);
+  const failed = await f.runner.run(date, async run => {
+    run.startFork?.(5, Date.parse(at));
+    const s = session(f, run, "failed");
+    assert.match(await s.call("daylog_overview"), /午夜前.*午夜后/);
+    assert.deepEqual(readJournal("failed"), ["夜间整理前"]);
+    await s.call("dream_note", { reflection: "未提交的反思" });
+    await s.call("dream_finish");
+    s.end("error");
+  });
+  assert.equal(failed.status, "failed");
+  assert.equal(f.memory.layers.cycle().batch, "");
+  assert.equal(f.memory.layers.cycle().journalEnd, 0);
+  assert.equal(f.memory.getDreamCheckpoint(), undefined);
+  assert.deepEqual(errors, ["agent"]);
+  await f.close();
+  f = open();
+  f.write(3, "2026-12-01T16:02:00Z", "失败后追加");
+  const before = initial();
+  const retry = await f.runner.run(date, async run => {
+    run.startFork?.(17, Date.parse(at));
+    const s = session(f, run, "retry");
+    f.write(4, "2026-12-01T16:03:00Z", "并发消息");
+    await f.memory.journalWrite("并发日记", [], zone);
+    const page = await s.call("daylog_overview");
+    assert.match(page, /午夜前.*午夜后.*失败后追加/);
+    assert.doesNotMatch(page, /并发消息/);
+    assert.deepEqual(readJournal("retry"), ["夜间整理前"]);
+    await s.call("dream_note", { reflection: "已提交的反思" });
+    await s.call("dream_finish");
+    assert.equal(f.memory.layers.cycle().batch, "");
+    assert.equal(existsSync(join(dir, file)), false);
+    s.end("blocked");
+  });
+  assert.equal(retry.status, "done");
+  const cycle = f.memory.layers.cycle();
+  assert.equal(cycle.batch, date);
+  assert.equal(cycle.boundary, 17);
+  assert.equal(cycle.journalEnd, 1);
+  assert.match(cycle.text, /已提交的反思/);
+  assert.doesNotMatch(cycle.text, /未提交的反思/);
+  assert.deepEqual(initial().subarray(0, before.length), before);
+  assert.equal(JSON.parse(f.memory.getDreamCheckpoint() ?? "{}")[first].offset, before.length);
+  const after = initial();
+  f.write(5, "2026-12-01T16:04:00Z", "新周期第一条");
+  assert.deepEqual(logs(), [first, date + ".jsonl"]);
+  assert.deepEqual(initial(), after);
+  writeFileSync(join(dir, file), "{torn checkpoint");
+  await f.close();
+  f = open();
+  assert.equal((await f.runner.run(date, async () => assert.fail("committed Dream was repeated"))).status, "done");
+  assert.equal(JSON.parse(readFileSync(join(dir, file), "utf8"))[first].offset, before.length);
+  f.write(6, "2026-12-02T16:01:00Z", "又过午夜");
+  assert.deepEqual(logs(), [first, date + ".jsonl"]);
+  const next = await f.runner.run("2026-12-03", async run => {
+    const s = session(f, run, "next");
+    const resumed = await s.call("daylog_overview");
+    assert.match(resumed, /并发消息/);
+    assert.doesNotMatch(resumed, /失败后追加/);
+    assert.match(await s.call("daylog_overview"), /新周期第一条.*又过午夜/);
+    assert.deepEqual(readJournal("next"), ["并发日记"]);
+    await s.call("dream_note");
+    await s.call("dream_finish");
+    s.end();
+  });
+  assert.equal(next.status, "done");
+  assert.equal(f.memory.layers.cycle().journalEnd, 2);
+  t.diagnostic(JSON.stringify({ fixture: "cycle", files: logs(), firstPrefixBytes: prefix.length,
+    failed: failed.status, retry: retry.status, snapshotBytes: before.length, retainedBytes: after.length,
+    firstBatch: cycle.batch, secondBatch: f.memory.layers.cycle().batch, journalEnd: f.memory.layers.cycle().journalEnd }));
+});
+
+test("a failed post-commit checkpoint mirror never reports a rolled-back cycle", async t => {
+  const work = mkdtempDisposableSync(join(tmpdir(), "pa-post-commit-"));
+  const f = fixture(work.path);
+  t.after(async () => { await f.runner.close(); f.memory.close(); work.remove(); });
+  const path = join(work.path, file);
+  const outcome = await f.runner.run(date, async run => {
+    const s = session(f, run, "checkpoint");
+    run.startFork?.(10, 100);
+    await s.call("daylog_overview");
+    await s.call("dream_note");
+    await s.call("dream_finish");
+    mkdirSync(path);
+    s.end();
+  });
+  assert.equal(outcome.status, "done");
+  assert.equal(f.memory.layers.cycle().batch, date);
+  assert.equal(f.runner.pending().length, 1);
+  renameSync(path, join(work.path, "mock-unavailable-mirror"));
+  await f.runner.run(date, async () => assert.fail("notification recovery re-ran Dream"));
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), JSON.parse(f.memory.getDreamCheckpoint() ?? "{}"));
+  f.runner.published(date);
+  assert.deepEqual(f.runner.pending(), []);
 });

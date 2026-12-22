@@ -59,10 +59,10 @@ function dreamSession(memory: PaMemory, log: ReturnType<typeof createDreamDayLog
   const journal = memory.layers.journalWindow();
   let journalEnd = journal.after;
   let nextPage = 1;
-  const pageEnds = new Map<string, number>();
+  const pages = new Map<string, { page: number; end: number }>();
   function readJournal(page = 1) {
     const { end, ...result } = memory.journalRange(journal.after, journal.through, page);
-    pageEnds.set(result.page, end);
+    pages.set(JSON.stringify(result), { page, end });
     return result;
   }
   const dream = createDreamTools(memory, log, { date, now, timeZone });
@@ -74,11 +74,10 @@ function dreamSession(memory: PaMemory, log: ReturnType<typeof createDreamDayLog
   function record(tool: string, text: string, time = Date.now()) {
     if (tool === "journal_read") {
       // A date lookup, skipped page or truncated result cannot advance the cycle cursor.
-      let page: { page: string };
-      try { page = JSON.parse(text); } catch { return; }
-      const end = pageEnds.get(page?.page);
-      if (end !== undefined && page.page.startsWith(nextPage + "/")) {
-        journalEnd = end;
+      const returned = pages.get(text);
+      pages.delete(text);
+      if (returned?.page === nextPage) {
+        journalEnd = returned.end;
         nextPage++;
       }
       return;
@@ -146,7 +145,6 @@ export function createNightlyDream(options: Options) {
 
   async function run(date: string, drive: (run: DreamAgentRun) => Promise<void>): Promise<NightResult> {
     const now = new Date();
-    let forked = false;
     let bound: string | undefined;
     let stage = "prepare";
     try {
@@ -171,7 +169,7 @@ export function createNightlyDream(options: Options) {
         date, signal, since: prior.endTime ? new Date(prior.endTime).toISOString() : undefined,
         previousReflection: previous && (await memory.visibleDreamNote(previous)).reflection,
         journal,
-        startFork(boundary,endTime) { forked = true; Object.assign(cut,{boundary,endTime}); },
+        startFork(boundary,endTime) { Object.assign(cut,{boundary,endTime}); },
         bind(sessionId) { bound = sessionId; sessions.set(sessionId, session); },
         get finished() { return session.finished; },
         get usedTokens() { return session.usedTokens; },
@@ -192,14 +190,14 @@ export function createNightlyDream(options: Options) {
       memory.commitToolDream(note, result.proposals, now, cutoff, next, timeZone, result.edits, result.base, cut, result.exclusions);
       stage = "checkpoint";
       restoreDreamProgress(dayLogDir, next);
-      pruneDayLog(dayLogDir, date, retention);
+      pruneDayLog(dayLogDir, date, retention, date + ".jsonl");
       return { status: "done", note };
     } catch (error) {
       options.logError(stage, error instanceof Error ? error.name : "unknown");
       const committed = memory.getDreamNote(date);
-      if (committed && forked) {
-        const checkpoint = memory.getDreamCheckpoint();
-        if (checkpoint) restoreDreamProgress(dayLogDir, checkpoint);
+      // The SQLite transaction is authoritative. A failing mirror or retention
+      // pass is repaired on the next run, without replaying a committed night.
+      if (committed) {
         return { status: "done", note: await memory.visibleDreamNote(committed) };
       }
       return { status: "failed" };

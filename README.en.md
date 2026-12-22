@@ -109,7 +109,7 @@ Link it into a DSH profile's `node_modules` and apply its [`cordis.patch.yml`](p
 | `PA_RERANK_URL`, `PA_RERANK_MODEL` | Use a compatible rerank endpoint, such as a local `llama-server` `/rerank`; default model name is `qwen3-reranker:4b-q8_0` |
 
 - **Cordis config**: Set `recallKinds` (default `["user", "pa-agentmsg"]`) to choose recall triggers. User text comes first when both arrive in one step; queries with an inbox batch are capped at 2,000 characters. Bailian settings can be omitted when embedding and rerank use local endpoints and chat uses `openai`.
-- **Raw log & retention**: Writes one `YYYY-MM-DD.jsonl` file per local date (directory mode `0700`, file mode `0600`). Configure `dayLog.keepDays` and `dayLog.maxMB` in Cordis for plugin-side retention. Cleanup runs at date rollover and after a successful Dreaming run; age-based cleanup removes processed files, while size-based cleanup removes from the oldest file and logs a warning if it discards unprocessed records.
+- **Raw log and retention**. The plugin appends to `YYYY-MM-DD.initial.jsonl` until the first Dream transaction commits. Each commit starts a new `YYYY-MM-DD.jsonl` batch (directory mode `0700`, file mode `0600`). Restarts and failed runs keep the current file. Cordis uses `dayLog.keepDays` and `dayLog.maxMB` to move fully processed older files to `.trash/`, logging each move. Active and unread records can exceed the target with a warning. Recycled logs still occupy disk space.
 
 #### Nightly Dreaming
 

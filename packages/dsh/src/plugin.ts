@@ -1,5 +1,5 @@
 import { createRecall } from "./recall.ts";
-import { parallelRecall } from "./parallel.ts";
+import { newRecallFacts, parallelRecall } from "./parallel.ts";
 import type { Agent } from "@deepseek-ai/dsh-agent";
 /**
  * DSH (cordis) plugin around pa-memory.
@@ -91,6 +91,14 @@ const messageText = (message: Msg, separator = "\n") =>
 const recallSource = "plugin:pa-memory";
 const journalTools = new Set(["journal_read","journal_write","shell","bash","memory_save_result","memory_deep_search","mail_read","mail_search","source_read","source_search"]);
 
+// The two Voice delegates use owner routing for live replies. Their task
+// paraphrase and playback hint are not a verbatim utterance by the owner.
+function voiceDelegation(message: Pick<UserMessage, "id" | "source">) {
+  const origin = (message.source as { paMessage?: { id: string; channel: string } }).paMessage;
+  return message.source.kind === "user" && (origin ? origin.channel === "voice" && origin.id.startsWith("pa-voice:")
+    : message.id.startsWith("pa-voice:"));
+}
+
 type Action = {
   name: string; resultRef: string; success: boolean; outcome?: string;
   receipt?: string; text?: string; to?: string;
@@ -126,7 +134,9 @@ function logRecord(sessionId: string, event: SessionEvent, userTurn: number, jou
       const kind: string = event.data.source.kind;
       if (kind === recallSource || kind === MEMORY_RECALL_SOURCE ||
           (kind === "pa-fork-result" && (event.data.source as { role?: string }).role === "recall")) return;
-      return { type: event.type, sessionId, turn: userTurn, ts, id, source: { kind }, content: logBlocks(content) };
+      const voice = voiceDelegation(event.data) ||
+        (kind === "pa-fork-result" && (event.data.source as { role?: string }).role === "voice");
+      return { type: event.type, sessionId, turn: userTurn, ts, id, source: { kind: voice ? "pa-voice" : kind }, content: logBlocks(content) };
     }
     case "assistant/message": {
       const { turn, message } = event.data;
@@ -173,7 +183,9 @@ export function apply(ctx: Context, config: Config): void {
     logError: (stage, kind) => console.warn("[pa-memory] 整理助理未正常完成。", { stage, kind }),
   }) : undefined;
   ctx.effect(() => async () => { await night?.close(); mem.close(); });
-  const forkInfo = (agent: Agent) => (ctx.get("paFork" as never) as { info(a: Agent): { rootId: string; role: string } | undefined } | undefined)?.info(agent);
+  const forkInfo = (agent: Agent) => (ctx.get("paFork" as never) as {
+    info(a: Agent): { rootId: string; role: string; runId?: string } | undefined;
+  } | undefined)?.info(agent);
   const ownsSession = (agent?: AgentContext["agent"]) => !!agent && (
     agent.session.id === (config.mainSessionId || "pa-main") ||
     !!(ctx.get("paFork" as never) as { isInherited?(a:Agent): boolean } | undefined)?.isInherited?.(agent as Agent)
@@ -183,10 +195,17 @@ export function apply(ctx: Context, config: Config): void {
   const running = new WeakMap<object,Cycle>();
   type Sources = Map<string, string>;
   const consulted = new WeakMap<object, { reads: Sources; matches: Sources; sent: Map<string, Sources> }>();
+  const heartbeats = new WeakSet<object>();
+  ctx.on("agent/created", ({ agent }) => {
+    const info = forkInfo(agent);
+    if (info?.role === "heartbeat" && info.rootId === config.mainSessionId && ownsSession(agent))
+      heartbeats.add(agent.session);
+    return undefined;
+  });
   ctx.on("session/event", (session: {id:string}, event:SessionEvent) => {
-    if (session.id !== config.mainSessionId) return;
+    if (session.id !== config.mainSessionId && !heartbeats.has(session)) return;
     if (event.type==="turn/start") {
-      running.set(session,mem.layers.cycle());
+      if (session.id === config.mainSessionId) running.set(session,mem.layers.cycle());
       consulted.set(session, { reads: new Map(), matches: new Map(), sent: new Map() });
     }
     if (event.type==="turn/end") {
@@ -228,7 +247,9 @@ export function apply(ctx: Context, config: Config): void {
     if (agent.session.id === config.mainSessionId) return running.get(agent.session) ?? mem.layers.cycle();
     return branches.get(agent);
   }
+  const committedCycle = (): string => mem.layers.cycle().batch;
   ctx.provide("paCognition", {
+    committedCycle,
     note: (date: string) => mem.getDreamNote(date),
     async idleJournal() {
       const journal = await mem.journalRead(timeZone, undefined, true);
@@ -265,7 +286,8 @@ export function apply(ctx: Context, config: Config): void {
   const recallReads = new WeakMap<Agent, Set<string>>();
   async function queryReadOnly(argv: string[], signal: AbortSignal, agent: Agent) {
     const session = night?.session(agent.session.id);
-    if (!ownsSession(agent) && !session) throw new Error("未授权的记忆查询");
+    const reading = recallReads.has(agent) && forkInfo(agent)?.role === "recall";
+    if (!ownsSession(agent) && !session && !reading) throw new Error("未授权的记忆查询");
     if (!ctx.tools.get?.("memory_deep_search", agent)) throw new Error("当前会话无记忆查询权限");
     const result = await mem.query(argv,signal,true);
     const gateway = ctx.get("paSense" as never) as {list(): Promise<{id:string;status:string}[]>} | undefined;
@@ -306,7 +328,7 @@ export function apply(ctx: Context, config: Config): void {
       "mem/smartgrep":"pa mem smartgrep 查询词作为首个参数，--instruct 指定检索意图，--rerank 设置重排条数，默认 8，0 关闭。详见 pa mem smartgrep --help。",
       "mem/refs":"facts 和 episodes 改用 L1 和 L0，用 pa mem refs 逐层追溯。详见 pa mem refs --help。" },
     help: memoryHelp,
-    guide: config.guide ? "个人经历只从授权记忆获取。已有资料足够时直接回答，证据不足时按需查证。区分用户主张、忆灵推断与实际观测。" : "",
+    guide: config.guide ? "按需用 memory_deep_search 核对经历，区分原话、观测和推断。" : "",
     finished: (agent: { session: { id: string } }) => night?.session(agent.session.id)?.finished ?? false,
     observe: (agent: { session: { id: string } }, tool: string, text: string) => night?.session(agent.session.id)?.record(tool, text),
   } as never);
@@ -372,7 +394,10 @@ export function apply(ctx: Context, config: Config): void {
     },
     output: journalOutput,
     async execute({ content, refs = [] }: { content: string; refs?: string[] }, exec: AgentContext & { signal: AbortSignal }) {
-      return canJournal(exec) ? JSON.stringify(await mem.journalWrite(content, refs, timeZone, exec.signal)) : denied;
+      if (!canJournal(exec)) return denied;
+      const info = exec.agent && heartbeats.has(exec.agent.session) ? forkInfo(exec.agent as Agent) : undefined;
+      if (info?.runId) refs = [...new Set([...refs, "heartbeat:" + info.runId])];
+      return JSON.stringify(await mem.journalWrite(content, refs, timeZone, exec.signal));
     },
   }), { when: canJournal });
 
@@ -471,7 +496,7 @@ export function apply(ctx: Context, config: Config): void {
       const signal = payload.signal ?? new AbortController().signal;
       facts = fast
         ? await fast(parent,payload.turn ?? 0,payload.step ?? 1,key,(userText || query).slice(0,maxQueryChars),hasOwner,signal)
-        : await recall(parent,key,query.slice(0,maxQueryChars),signal);
+        : newRecallFacts(ctx, parent, await recall(parent,key,query.slice(0,maxQueryChars),signal));
     } catch {
       console.warn("[pa-memory] recall failed ms=" + (Date.now() - t0));
       return decision;
@@ -488,16 +513,24 @@ export function apply(ctx: Context, config: Config): void {
   {
     type PendingCall = { name: string; args?: string; daylog?: string };
     const actions = new Map<string, Map<string, PendingCall>>();
-    const writeLog = config.dayLogDir && createDayLogWriter(config.dayLogDir, process.env.TZ || DEFAULT_TIME_ZONE, config.dayLog ?? DEFAULT_DAY_LOG);
+    const writeLog = config.dayLogDir && createDayLogWriter(config.dayLogDir, timeZone, config.dayLog ?? DEFAULT_DAY_LOG, committedCycle);
     const turns = new Map<string, { number: number; journalCalls: Set<string> }>();
-    ctx.on("session/event", (session: { id: string }, event: SessionEvent) => {
+    ctx.on("agent/disposed", ({ agent }) => { actions.delete(agent.session.id); });
+    ctx.on("session/event", (session: { id: string; inheritedEventCount?: number }, event: SessionEvent) => {
       const sid = session.id;
-      if (!canWrite(sid) || /^pa-(?:voice|recall|dream|heartbeat|watch)-/.test(sid)) return;
+      const heartbeat = heartbeats.has(session);
+      if (heartbeat) {
+        // Keep only newly confirmed owner deliveries. Branch inputs, drafts
+        // and intermediate tool output stay out of Main's log and L0.
+        if (event.seq < (session.inheritedEventCount ?? 0) ||
+          !(event.type === "tool/result" || event.type === "turn/end" ||
+            (event.type === "tool/call" && event.data.name === "im_send"))) return;
+      } else if (!canWrite(sid) || /^pa-(?:voice|recall|dream|heartbeat|watch)-/.test(sid)) return;
       const ts = new Date(event.time).toISOString();
       const linked = event.type === "tool/result" ? (event.data.meta as { paActions?: Action[] } | undefined)?.paActions : undefined;
       const sentLogs = new Map<string, string>();
       let daylog: string | undefined;
-      if (writeLog) {
+      if (writeLog && !heartbeat) {
         if (event.type === "turn/start") turns.set(sid, { number: event.data.turn, journalCalls: new Set() });
         try {
           const turn = turns.get(sid);
@@ -524,7 +557,7 @@ export function apply(ctx: Context, config: Config): void {
         actions.set(sid, calls);
       }
       if (event.type === "turn/end") actions.delete(sid);
-      if (event.type === "user/message" && event.data.source.kind === "user") {
+      if (event.type === "user/message" && event.data.source.kind === "user" && !voiceDelegation(event.data)) {
         const source = event.data.source as { paMessage?: { id: string; channel: string } };
         mem.layers.observe({ source: source.paMessage?.channel ?? sid, event: source.paMessage?.id ?? event.data.id, at: ts,
           text: logText(event.data.content), author: "user", trust: "user", daylog });
@@ -547,12 +580,12 @@ export function apply(ctx: Context, config: Config): void {
           const exit = /\[exit code: (\d+)\]/.exec(receipt)?.[1];
           const outcome = action.outcome ?? (!action.success || (exit && exit !== "0") ? "failed" : /排队中|pending/.test(receipt) ? "queued"
             : /结果不明|uncertain/.test(receipt) ? "unknown" : exit === "0" || /^已送达|^已显示在网页/.test(receipt) ? "confirmed" : "unknown");
-          mem.layers.observe({source:"action",event:action.resultRef,at:ts,author:"忆灵",trust:"system",
+          if (!heartbeat) mem.layers.observe({source:"action",event:action.resultRef,at:ts,author:"PA",trust:"system",
             text: action.name+" "+outcome, outcome, daylog, resultRef:String(message.id)});
           const text = confirmedText(action);
           if (text && !mem.matchesNegative(text)) {
             // Link the words to the original call, independently of the shell receipt.
-            mem.layers.observe({source:"delivered",event:action.resultRef,at:ts,author:"忆灵",trust:"system",
+            mem.layers.observe({source:"delivered",event:action.resultRef,at:ts,author:"PA",trust:"system",
               text, outcome:"confirmed", daylog:sentLogs.get(action.resultRef), resultRef:String(message.id),
               consulted:consulted.get(session)?.sent.get(linked?.length ? action.resultRef : message.toolCallId)});
           }

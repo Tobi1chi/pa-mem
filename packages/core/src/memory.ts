@@ -633,9 +633,10 @@ export class PaMemory {
     const pages = Math.max(1, Math.ceil(Number(count.total) / size));
     if (!Number.isInteger(page) || page < 1 || page > pages) throw new RangeError("日记页码超出范围");
     const rows = this.db.prepare("SELECT id,day,ts timestamp,content,refs FROM journal_entries WHERE id>? AND id<=? ORDER BY id LIMIT ? OFFSET ?")
-      .all(after, through, size, (page - 1) * size);
-    const entries = rows.map(r => ({ ...r, timestamp: String(r.timestamp), refs: JSON.parse(String(r.refs)) as string[] }))
-      .filter(r => !r.refs.some(ref => this.layers.hiddenJournalRef(ref, r.timestamp)));
+      .all(after, through, size, (page - 1) * size) as (Omit<JournalEntry, "refs"> & { day: string; refs: string })[];
+    const entries = rows.map(r => ({ ...r, refs: JSON.parse(r.refs) as string[] }))
+      .filter(r => !this.matchesNegative(r.content) &&
+        !r.refs.some(ref => this.layers.hiddenJournalRef(ref, r.timestamp) || this.matchesNegative(ref)));
     return { page: page + "/" + pages, entries, end: Number(rows.at(-1)?.id ?? after) };
   }
 

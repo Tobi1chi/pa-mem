@@ -156,6 +156,22 @@ test("a log write failure leaves L0 and the conversation event handler working",
   assert.equal(f.notes().length, 1);
 });
 
+test("Voice handoffs and in-call delegation keep their source without fabricating a user utterance", t => {
+  const f = fixture(t, { autoRecall: false });
+  f.event(main, "turn/start", { turn: 1 });
+  f.event(main, "user/message", { ...message("relay", "语音转交的请求"),
+    source: { kind: "user", paMessage: { id: "pa-voice:call:1", channel: "voice" } } });
+  f.event(main, "user/message", message("pa-voice:fallback:1", "另一条转述"));
+  f.event(main, "user/message", { ...message("ended", "通话已结束"),
+    source: { kind: "pa-fork-result", role: "voice" } });
+  f.event(main, "user/message", { ...message("note", "本人发来的语音转写"),
+    source: { kind: "user", paMessage: { id: "owner-audio", channel: "voice" } } });
+  f.event(main, "turn/end", { turn: 1 });
+  assert.deepEqual(f.notes(), [["voice", "本人发来的语音转写"]]);
+  assert.deepEqual(f.day().flatMap(e => e.type === "user/message" ? [e.source.kind] : []),
+    ["pa-voice", "pa-voice", "pa-voice", "user"]);
+});
+
 test("only main may write the journal and deep search can find same-day L0", async t => {
   const f = fixture(t);
   assert.equal(f.tools.has("memory_feedback"),false);

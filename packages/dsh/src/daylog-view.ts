@@ -70,6 +70,8 @@ export function speakerOf(record: DayLogRecord, replyTools: ReadonlySet<string>)
   switch (record.type) {
     case "user/message":
       if (record.source.kind === "user") return { speaker: "用户", trust: "user" };
+      if (record.source.kind === "pa-voice") return { speaker: "PA 通话转述", trust: "system" };
+      if (record.source.kind === "pa-fork-result") return { speaker: "PA 分支交接", trust: "system" };
       if (record.source.kind === "pa-agentmsg") return { speaker: "收件箱", trust: "external" };
       if (record.source.kind === "subagent-settled") return { speaker: "子任务汇报", trust: "external" };
       return { speaker: record.source.kind, trust: "external" };
@@ -97,6 +99,8 @@ export function turnLines(turn: Turn, date: string, replyTools: ReadonlySet<stri
         const text = logText(record.content);
         if (!text.trim()) break;
         if (kind === "user") lines.push({ ref: ref(offset), at, speaker: "用户", text, trust: "user", kind: "user" });
+        else if (kind === "pa-voice" || kind === "pa-fork-result")
+          lines.push({ ref: ref(offset), at, ...speakerOf(record, replyTools), text, kind: "note" });
         else if (kind === "pa-agentmsg") {
           lines.push({ ref: ref(offset), at, speaker: "收件箱", text: text.replace(INBOX_HEADER, ""), trust: "external", kind: "inbox" });
         } else if (kind === "subagent-settled") {

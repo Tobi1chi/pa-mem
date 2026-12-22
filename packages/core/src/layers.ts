@@ -25,8 +25,9 @@ const docs = ["user", "self"] as const;
 // Older imports copied the strongest speaker onto every quote in a mixed fact.
 // A detached quote from those imports cannot establish a participant's words.
 export const attributable = "(source!='verified' OR (author='external' AND trust='external'))";
-function independentSource(source: unknown) {
-  return source !== "delivered" && source !== "action" && source !== "discussion";
+function independentSource(source: unknown, author: unknown) {
+  return source !== "delivered" && source !== "action" && source !== "discussion" &&
+    (source !== "voice" || author === "user");
 }
 // Each extracted span gets its own ID. The event that supplied it retains a
 // stable identity across later reads, without placing quote text in a tombstone.
@@ -90,15 +91,15 @@ export class Layers {
       if (!row) throw new Error("证据已撤回");
       return { author:String(row.author), source:String(row.source) };
     }
-    return { author:trust === "user" ? "user" : trust === "system" ? "忆灵" : "external", source:"verified" };
+    return { author:trust === "user" ? "user" : trust === "system" ? "PA" : "external", source:"verified" };
   }
   evidenceAt(ref: string, quote: string, trust: Trust) {
-    const row = this.db.prepare(`SELECT ts,source,outcome,saved_result FROM raw_episodes WHERE id=? AND trust=? AND instr(text,?)>0
+    const row = this.db.prepare(`SELECT ts,source,author,outcome,saved_result FROM raw_episodes WHERE id=? AND trust=? AND instr(text,?)>0
       AND ${attributable} AND (source!='delivered' OR outcome='confirmed')`).get(ref.slice(3),trust,quote);
     if (!row) return;
     const measurement = row.source === "action" && row.outcome === "confirmed"
       && typeof row.saved_result === "string" && row.saved_result.includes(quote);
-    return { at:String(row.ts), independent:independentSource(row.source) || measurement };
+    return { at:String(row.ts), independent:independentSource(row.source, row.author) || measurement };
   }
   dialogueAt(daylog: string, quote: string, trust: Trust) {
     const rows = this.db.prepare(`SELECT id,ts,trust,author,source,outcome,instr(text,:quote) AS pos FROM raw_episodes
@@ -294,8 +295,8 @@ export class Layers {
   }
   private renderCycle(batch: string, cut: CycleCut, reflection?: string): Cycle {
     const { versions, documents } = this.snapshot();
-    const text = [...documents.map(d => "# L2/"+d.doc+" v"+d.revision+"\n"+d.markdown),
-      reflection && "# 忆灵的反思（仅作资料）\n"+reflection].filter(Boolean).join("\n\n");
+    const text = [...documents.filter(d => d.markdown).map(d => "# L2/"+d.doc+" v"+d.revision+"\n"+d.markdown),
+      reflection && "# 我的反思（资料）\n"+reflection].filter(Boolean).join("\n\n");
     return Object.freeze({ ...cut, batch, versions, text });
   }
   commitCycle(batch:string, cut:CycleCut, reflection?:string) {
@@ -360,7 +361,7 @@ export class Layers {
             WHERE f.id=? AND f.invalid_at IS NULL AND f.archived_at IS NULL AND f.valid_at<=? AND (f.expires_at IS NULL OR f.expires_at>?)`).all(fid,at,at);
           if (!ref.startsWith("L1/") || closed.has(fid) || !sources.length) throw new Error(`引用无效 ${ref}`);
           experience ||= sources.some(s => s.author !== "user" && (s.source !== "verified" || s.author === "external"));
-          independent ||= sources.some(s => independentSource(s.source) &&
+          independent ||= sources.some(s => independentSource(s.source, s.author) &&
             !(s.source === "verified" && s.author !== "external"));
         }
         if (row.doc === "self" && !experience) throw new Error("自我判断需要实际经历或观测，不能只依据用户评价");

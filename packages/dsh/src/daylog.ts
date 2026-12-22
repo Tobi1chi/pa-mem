@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
-  appendFileSync, chmodSync, closeSync, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync,
-  readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
+  appendFileSync, chmodSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync,
+  readdirSync, renameSync, statSync, writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { buildGrams, scoreText, type SessionEntry } from "@pa-mem/core";
@@ -11,7 +11,7 @@ import { findSnippets, groupTurns, overviewItem, recordText, speakerOf, splitPar
 export const DEFAULT_TIME_ZONE = "Asia/Shanghai";
 export const DEFAULT_DAY_LOG = { keepDays: 365, maxMB: 200 };
 const progressName = ".dreamed.json";
-const dateFile = /^\d{4}-\d{2}-\d{2}\.jsonl$/;
+const dateFile = /^\d{4}-\d{2}-\d{2}(?:\.initial)?\.jsonl$/;
 const dayMs = 86_400_000;
 
 export interface DayLogRetention {
@@ -31,7 +31,15 @@ type Progress = Record<string, FileProgress>;
 
 function readProgress(dir: string): Progress {
   const path = join(dir, progressName);
-  return existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as Progress : {};
+  if (!existsSync(path)) return {};
+  try {
+    const value = JSON.parse(readFileSync(path, "utf8"));
+    if (value && typeof value === "object" && !Array.isArray(value)) return value;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  console.warn("[pa-memory] 日志游标副本损坏，按已提交进度恢复。");
+  return {};
 }
 
 function files(dir: string): string[] {
@@ -41,14 +49,15 @@ function files(dir: string): string[] {
 }
 
 function sameFile(cursor: FileProgress | undefined, file: Omit<FileProgress, "offset">): cursor is FileProgress {
-  return !!cursor && cursor.dev === file.dev && cursor.ino === file.ino && cursor.birthtimeMs === file.birthtimeMs;
+  return !!cursor && Number.isSafeInteger(cursor.offset) && cursor.offset >= 0 &&
+    cursor.dev === file.dev && cursor.ino === file.ino && cursor.birthtimeMs === file.birthtimeMs;
 }
 
 const dateFormatter = (timeZone: string) => new Intl.DateTimeFormat("en-CA", {
   timeZone, year: "numeric", month: "2-digit", day: "2-digit",
 });
 
-export function pruneDayLog(dir: string, today: string, retention: DayLogRetention): void {
+export function pruneDayLog(dir: string, today: string, retention: DayLogRetention, activeFile?: string): void {
   if (retention.keepDays === 0 && retention.maxMB === 0) return;
   const progress = readProgress(dir);
   const cutoff = Date.parse(today) - retention.keepDays * dayMs;
@@ -59,9 +68,9 @@ export function pruneDayLog(dir: string, today: string, retention: DayLogRetenti
     const stat = statSync(path, { throwIfNoEntry: false });
     if (!stat?.isFile()) continue;
     const cursor = progress[name];
-    const processed = sameFile(cursor, stat) && cursor.offset === stat.size;
+    const processed = name !== activeFile && sameFile(cursor, stat) && cursor.offset === stat.size;
     if (retention.keepDays > 0 && processed && Date.parse(name.slice(0, 10)) <= cutoff) {
-      unlinkDayLog(path);
+      recycleDayLog(dir, name);
     } else {
       remaining.push({ name, size: stat.size, processed });
       total += stat.size;
@@ -71,16 +80,18 @@ export function pruneDayLog(dir: string, today: string, retention: DayLogRetenti
   const cap = retention.maxMB * 1024 * 1024;
   for (const { name, size, processed } of remaining) {
     if (total <= cap) break;
-    if (unlinkDayLog(join(dir, name)) && !processed) {
-      console.warn(`[pa-memory] day log limit removed unprocessed file ${name}`);
-    }
-    total -= size;
+    if (processed && recycleDayLog(dir, name)) total -= size;
   }
+  if (total > cap) console.warn("[pa-memory] 日志超出容量目标，当前周期和未读记录已保留。");
 }
 
-function unlinkDayLog(path: string): boolean {
+function recycleDayLog(dir: string, name: string): boolean {
+  const trash = join(dir, ".trash");
+  mkdirSync(trash, { recursive: true, mode: 0o700 });
+  const moved = name + "." + randomUUID();
   try {
-    unlinkSync(path);
+    renameSync(join(dir, name), join(trash, moved));
+    console.warn("[pa-memory] 已移入日志回收站 %s → .trash/%s", name, moved);
     return true;
   } catch (error) {
     if ((error as { code?: string }).code !== "ENOENT") throw error;
@@ -88,12 +99,24 @@ function unlinkDayLog(path: string): boolean {
   }
 }
 
-export function createDayLogWriter(dir: string, timeZone: string, retention: DayLogRetention) {
+/**
+ * A managed host supplies the committed Dream batch. Before the first success the
+ * initial file survives restarts and midnight, even if the first Dream is today.
+ * The standalone reader/writer API without a cycle keeps calendar semantics.
+ */
+export function createDayLogWriter(dir: string, timeZone: string, retention: DayLogRetention, committedCycle?: () => string) {
   const day = dateFormatter(timeZone);
+  let initial: string | undefined;
   let lastDate: string | undefined;
   let interruptedAppend = false;
   return (record: DayLogRecord) => {
-    const date = day.format(new Date(record.ts));
+    let date = committedCycle ? committedCycle() : day.format(new Date(record.ts));
+    if (!date) {
+      initial ??= files(dir).find(name => name.endsWith(".initial.jsonl"))?.slice(0, -6)
+        ?? day.format(new Date(record.ts)) + ".initial";
+      date = initial;
+    }
+    if (!dateFile.test(date + ".jsonl")) throw new RangeError("无效的整理周期");
     const path = join(dir, `${date}.jsonl`);
     const rollover = date !== lastDate;
     if (rollover) {
@@ -101,7 +124,7 @@ export function createDayLogWriter(dir: string, timeZone: string, retention: Day
       chmodSync(dir, 0o700);
       if (existsSync(path)) chmodSync(path, 0o600);
     }
-    if ((rollover || interruptedAppend) && existsSync(path)) discardUnfinishedLine(path);
+    if ((rollover || interruptedAppend) && existsSync(path)) sealUnfinishedLine(path);
     const offset = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
     try {
       appendFileSync(path, JSON.stringify(record) + "\n", { mode: 0o600 });
@@ -111,36 +134,32 @@ export function createDayLogWriter(dir: string, timeZone: string, retention: Day
     }
     interruptedAppend = false;
     lastDate = date;
-    if (rollover) pruneDayLog(dir, date, retention);
+    if (rollover) {
+      try { pruneDayLog(dir, date.slice(0, 10), retention, date + ".jsonl"); }
+      catch { console.warn("[pa-memory] 日志已追加，留存清理待重试。"); }
+    }
     return "daylog:" + date + ":" + offset;
   };
 }
 
-/** A restarted writer must not join a new record onto an interrupted append. */
-function discardUnfinishedLine(path: string): void {
-  const fd = openSync(path, "r+");
+// Append JSON whitespace before the LF. A complete record missing just the LF
+// stays valid. Only a malformed line sealed this way is treated as a torn append.
+const tornSuffix = "\t \t\t ";
+function sealUnfinishedLine(path: string): void {
+  const fd = openSync(path, "r");
   try {
     const { size } = fstatSync(fd);
-    const chunk = Buffer.allocUnsafe(64 * 1024);
-    for (let end = size; end > 0;) {
-      const start = Math.max(0, end - chunk.length);
-      const count = readSync(fd, chunk, 0, end - start, start);
-      const last = chunk.subarray(0, count).lastIndexOf(10);
-      if (last >= 0) {
-        const complete = start + last + 1;
-        if (complete < size) ftruncateSync(fd, complete);
-        return;
-      }
-      end = start;
-    }
-    if (size) ftruncateSync(fd, 0);
+    const last = Buffer.alloc(1);
+    if (size && readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 10)
+      appendFileSync(path, tornSuffix + "\n");
   } finally {
     closeSync(fd);
   }
 }
 
+type Visitor<T> = (record: DayLogRecord, end: number, start: number) => T;
 /** Read the opening snapshot of one file. Offsets always point just after a complete LF. */
-function scanFile(path: string, line: ((record: DayLogRecord, end: number) => boolean) | ((record: DayLogRecord, end: number) => void),
+function scanFile(path: string, line: Visitor<boolean> | Visitor<void>,
   from = 0, through = Infinity): FileProgress | undefined {
   let fd: number;
   try {
@@ -164,10 +183,18 @@ function scanFile(path: string, line: ((record: DayLogRecord, end: number) => bo
       for (let end = bytes.indexOf(10); end >= 0; end = bytes.indexOf(10, start)) {
         const tail = bytes.subarray(start, end);
         const text = (parts.length ? Buffer.concat([...parts, tail]) : tail).toString("utf8");
+        const lineStart = offset;
         offset = position + end + 1;
-        if (text.trim() && line(JSON.parse(text) as DayLogRecord, offset) === false) return { offset, dev, ino, birthtimeMs };
         parts = [];
         start = end + 1;
+        if (!text.trim()) continue;
+        let record: DayLogRecord;
+        try { record = JSON.parse(text); } catch (error) {
+          if (!text.endsWith(tornSuffix)) throw error;
+          console.warn("[pa-memory] 跳过写入中断的残行，原字节仍保留在偏移 %d。", lineStart);
+          continue;
+        }
+        if (line(record, offset, lineStart) === false) return { offset, dev, ino, birthtimeMs };
       }
       if (start < count) parts.push(Buffer.from(bytes.subarray(start)));
       position += count;
@@ -185,7 +212,11 @@ export function searchRecentDialogue(dir: string, queries: string[], timeZone: s
   const since = now - 7 * dayMs;
   const from = dateFormatter(timeZone).format(since);
   const records: DayLogRecord[] = [];
-  for (const name of files(dir).filter(name => name.slice(0, 10) >= from)) {
+  // A cycle can span several dates. Include the file that was active when
+  // the lookback window opened, then filter by individual event timestamps.
+  const logs = files(dir);
+  const start = logs.findLastIndex(name => name.slice(0, 10) < from);
+  for (const name of logs.slice(Math.max(0, start))) {
     scanFile(join(dir, name), record => {
       if (record.type === "assistant/message") return; // Only confirmed sends count as PA dialogue here.
       if (record.type === "tool/call" && !DEFAULT_REPLY_TOOLS.includes(record.name)) return;
@@ -235,7 +266,7 @@ export function restoreDreamProgress(dir: string, checkpoint: string) {
 const overviewChars = 9000;
 const searchChars = 6000;
 const resultChars = 6000;
-const refPattern = /^daylog:(\d{4}-\d{2}-\d{2}):(0|[1-9]\d*)$/;
+const refPattern = /^daylog:(\d{4}-\d{2}-\d{2}(?:\.initial)?):(0|[1-9]\d*)$/;
 
 function isLineStart(path: string, offset: number): boolean {
   if (offset === 0) return true;
@@ -259,12 +290,12 @@ export function createDreamDayLog(dir: string, date: string,
     timeZone: options.timeZone ?? DEFAULT_TIME_ZONE, hour: "2-digit", minute: "2-digit",
   });
   const previous = readProgress(dir);
-  const days = files(dir).filter(name => name.slice(0, 10) < date).flatMap(name => {
+  const days = files(dir).filter(name => name.slice(0, 10) < date || name === date + ".initial.jsonl").flatMap(name => {
     const stat = statSync(join(dir, name), { throwIfNoEntry: false });
     if (!stat) return [];
     const saved = previous[name];
     const offset = sameFile(saved, stat) && saved.offset <= stat.size ? saved.offset : 0;
-    return [{ date: name.slice(0, 10), path: join(dir, name), size: stat.size,
+    return [{ date: name.slice(0, -6), path: join(dir, name), size: stat.size,
       cursor: { offset, dev: stat.dev, ino: stat.ino, birthtimeMs: stat.birthtimeMs } as FileProgress }];
   });
   type Day = (typeof days)[number];
@@ -274,10 +305,8 @@ export function createDreamDayLog(dir: string, date: string,
 
   function scan(day: Day, from = 0) {
     const records: Positioned[] = [];
-    let position = from;
-    const cursor = scanFile(day.path, (record, end) => {
+    const cursor = scanFile(day.path, (record, end, position) => {
       if (!options.visible || options.visible("daylog:"+day.date+":"+position,record)) records.push({ offset: position, end, record });
-      position = end;
     }, from, day.size);
     if (cursor && !sameFile(day.cursor, cursor)) throw new Error("原始日志在整理期间被替换。");
     return { records, scanned: cursor?.offset ?? from };
@@ -298,7 +327,7 @@ export function createDreamDayLog(dir: string, date: string,
       if (!found) return "from 请填 daylog_overview 返回的 next。";
       ({ day, offset: start } = found);
     } else if (args.date) {
-      day = days.find(d => d.date === args.date);
+      day = days.find(d => d.date === args.date) ?? days.find(d => d.date === args.date + ".initial");
       if (!day) return `没有 ${args.date} 之前可读的日志。`;
     } else {
       day = days.find(d => d.cursor.offset < d.size);
@@ -351,7 +380,10 @@ export function createDreamDayLog(dir: string, date: string,
   function result(args: { ref: string; part?: number; query?: string }): string {
     const found = locate(args.ref ?? "");
     let hit: DayLogRecord | undefined;
-    if (found) scanFile(found.day.path, record => { hit = record; return false; }, found.offset, found.day.size);
+    if (found) scanFile(found.day.path, (record, _end, start) => {
+      if (start === found.offset) hit = record;
+      return false;
+    }, found.offset, found.day.size);
     if (!found || !hit || (options.visible && !options.visible(args.ref.trim(), hit)) || hit.type === "turn/end") return "找不到这条记录。";
     const record = hit;
     const text = record.type === "tool/call" && replyTools.has(record.name)

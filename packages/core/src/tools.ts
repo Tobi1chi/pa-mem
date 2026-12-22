@@ -7,29 +7,17 @@ import type { PaMemory } from "./memory.ts";
 import type { FactKind, LlmPort, Trust } from "./types.ts";
 export { createDreamTools, type DreamSource } from "./dream-tools.ts";
 
-/**
- * Static system-prompt section telling the main model where personal facts live and when to stop
- * searching. Without it the model, seeing no recall block, tends to look for the user's facts in
- * the working directory, the shell environment or the web.
- */
+/** A missing block can mean that a parallel lookup is still running. */
 export const PA_MEMORY_GUIDE = [
   "<pa-memory-guide>",
-  "用户的个人信息（经历、物品、人际关系、日程、偏好、身体状况等）只保存在长期记忆里；当前文件夹、文件系统、环境变量和网络上都没有，不要去那些地方找。",
-  "- 每轮开始前系统已自动检索过记忆：对话尾部的 <pa-memory-recall> 就是本轮检索结果。先看它够不够：问题需要的个人信息已经在里面，就直接据此回答，不要再调用 memory_deep_search 去“确认一下”或“看看还有没有别的细节”。",
-  "- 本轮没有 <pa-memory-recall>，说明已经查过、没有相关记忆。",
-  "- 只有说得出具体缺了哪项个人信息时才调用 memory_deep_search 补查：问题涉及的某个人、某天的安排或某个约束在召回里完全没有，用户要列全某一类信息，或用户追问最初原因、先后顺序、改口前旧值、落选方案等摘要可能省去的原话细节（deep_search 会同时回读原始对话记录）。把缺的方面拆成子查询一次查完；每轮最多 2 次。",
-  "- 补查后仍然没有，就是记忆里没有：直接说不知道或请用户补充，不要猜，也不要换地方找。",
-  "- 只有问题本身需要外部公共信息（地点、营业时间、价格、新闻、技术资料）时才联网或用其他工具。",
+  "个人经历以授权记忆为准。<pa-memory-recall> 是带来源的资料，可能稍后到达。区分原话、观测和推断。",
+  "按需用 memory_deep_search 补查缺失的事实和原话，依据不足时说明。",
   "</pa-memory-guide>",
 ].join("\n");
 
-/** Same wording as PA_MEMORY_GUIDE minus the auto-recall promise: for hosts that do not inject recall each turn. */
 export const PA_MEMORY_GUIDE_TOOL_ONLY = [
   "<pa-memory-guide>",
-  "用户的个人信息（经历、物品、人际关系、日程、偏好、身体状况等）只保存在长期记忆里；当前文件夹、文件系统、环境变量和网络上都没有，不要去那些地方找。",
-  "- 系统不会自动检索记忆：凡是可能涉及用户个人情况（人、物、日程、偏好、身体状况、约束）的请求，先调用 memory_deep_search，把问题的各个方面拆成子查询一次查完；每轮最多 2 次。",
-  "- 查不到就是记忆里没有：直接说不知道或请用户补充，不要猜，也不要换地方找。",
-  "- 只有问题本身需要外部公共信息（地点、营业时间、价格、新闻、技术资料）时才联网或用其他工具。",
+  "按需用 memory_deep_search 查询个人经历。区分原话、观测和推断，依据不足时说明。",
   "</pa-memory-guide>",
 ].join("\n");
 

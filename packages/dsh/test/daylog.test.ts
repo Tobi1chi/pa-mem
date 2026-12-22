@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { SessionEntry } from "@pa-mem/core";
 import { DEFAULT_REPLY_TOOLS, toDreamingEntries, type DayLogRecord } from "../src/daylog-entries.ts";
-import { createDayLogWriter, DEFAULT_TIME_ZONE, pruneDayLog, runDayLogDreaming, searchRecentDialogue } from "../src/daylog.ts";
+import { createDayLogWriter, createDreamDayLog, DEFAULT_TIME_ZONE, pruneDayLog, runDayLogDreaming, searchRecentDialogue } from "../src/daylog.ts";
 
 const ts = "2026-11-30T07:00:00.000Z";
 const base = (turn: number) => ({ sessionId: "pa-main", ts, turn });
@@ -114,6 +114,17 @@ test("only complete lines advance the byte cursor, and failure leaves it unchang
   assert.equal(calls, 3);
 });
 
+test("a long initial cycle remains searchable by the real event time", () => {
+  using work = mkdtempDisposableSync(join(tmpdir(), "pa-long-cycle-"));
+  const write = createDayLogWriter(work.path, DEFAULT_TIME_ZONE, retainAll, () => "");
+  write({ ...user(1, "old", "旧的记录"), ts: "2026-11-01T01:00:00Z" });
+  write(user(2, "new", "新的记录"));
+  assert.deepEqual(jsonl(work.path), ["2026-11-01.initial.jsonl"]);
+  assert.deepEqual(searchRecentDialogue(work.path, ["记录"], DEFAULT_TIME_ZONE, Date.parse(ts)), [
+    { at: ts, speaker: "用户", text: "新的记录" },
+  ]);
+});
+
 test("earlier context keeps the last ten spoken messages across dates and matches a result across a checkpoint", async () => {
   using tmp = mkdtempDisposableSync(join(tmpdir(), "pa-mem-day-log-"));
   const write = createDayLogWriter(tmp.path, DEFAULT_TIME_ZONE, retainAll);
@@ -147,7 +158,12 @@ test("a restarted writer appends after the last complete record", async () => {
   createDayLogWriter(tmp.path, DEFAULT_TIME_ZONE, retainAll)(user(1, "first", "第一条完整消息"));
   const path = join(tmp.path, jsonl(tmp.path)[0]);
   appendFileSync(path, '{"type":"user/message","id":"partial');
-  createDayLogWriter(tmp.path, DEFAULT_TIME_ZONE, retainAll)(user(2, "second", "重启后的消息"));
+  const prefix = readFileSync(path);
+  const ref = createDayLogWriter(tmp.path, DEFAULT_TIME_ZONE, retainAll)(user(2, "second", "重启后的消息"));
+  assert.deepEqual(readFileSync(path).subarray(0, prefix.length), prefix);
+  const log = createDreamDayLog(tmp.path, "2026-12-01");
+  assert.equal(JSON.parse(log.result({ ref })).text, "重启后的消息");
+  assert.equal(JSON.parse(log.overview({})).turns[1].user[0].ref, ref);
   await run(tmp.path, async entries => {
     assert.deepEqual(texts(entries), ["第一条完整消息", "重启后的消息"]);
     return { status: "done" };
@@ -175,7 +191,7 @@ test("crossing local midnight applies age retention and creates private paths", 
   assert.equal(statSync(join(dir, ".dreamed.json")).mode & 0o777, 0o600);
 });
 
-test("size retention removes oldest first and warns only when discarding unprocessed records", async t => {
+test("retention recycles processed logs and protects unread files even above the size target", async t => {
   using tmp = mkdtempDisposableSync(join(tmpdir(), "pa-mem-day-log-"));
   const dir = tmp.path;
   const write = createDayLogWriter(dir, DEFAULT_TIME_ZONE, retainAll);
@@ -185,13 +201,18 @@ test("size retention removes oldest first and warns only when discarding unproce
   put(25, "old unread");
   put(29, "last unread");
   const [, old, latest] = jsonl(dir);
+  const warn = t.mock.method(console, "warn", () => {});
+  const bytes = readFileSync(join(dir, jsonl(dir)[0]));
   pruneDayLog(dir, "2026-11-30", { keepDays: 3, maxMB: 0 });
   assert.deepEqual(jsonl(dir), [old, latest], "age retention keeps unread records");
-  const warn = t.mock.method(console, "warn", () => {});
+  const recycled = readdirSync(join(dir, ".trash"));
+  assert.equal(recycled.length, 1);
+  assert.deepEqual(readFileSync(join(dir, ".trash", recycled[0])), bytes);
+  assert.ok(String(warn.mock.calls[0].arguments).includes(recycled[0]));
   pruneDayLog(dir, "2026-11-30", { keepDays: 0, maxMB: statSync(join(dir, latest)).size / (1024 ** 2) });
-  assert.deepEqual(jsonl(dir), [latest]);
-  assert.equal(warn.mock.callCount(), 1);
-  assert.match(String(warn.mock.calls[0].arguments[0]), /2026-11-25\.jsonl/);
+  assert.deepEqual(jsonl(dir), [old, latest]);
+  assert.equal(warn.mock.callCount(), 2);
+  assert.match(String(warn.mock.calls[1].arguments[0]), /未读记录已保留/);
   assert.ok(existsSync(join(dir, ".dreamed.json")));
 });
 
