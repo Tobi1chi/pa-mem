@@ -322,7 +322,6 @@ export function apply(ctx: Context, config: Config): void {
     dreamRoutes: {daylog_overview:"daylog overview",daylog_turn:"daylog turn",daylog_result:"daylog result",history_search:"daylog search",
       journal_read:"journal read",journal_write:"journal write",dream_preview:"dream preview",dream_exclude:"dream exclude",
       memory_propose:"dream propose",dream_note:"dream note",dream_finish:"dream finish"},
-    nativeChanges: { memory_feedback:"原 memory_feedback 已移除。用 journal_write 记录更正和遗忘意图，夜间生效。详见当前工具定义。" },
     changes: { memory_feedback:"删除即时修改入口。用 pa journal write 记录自然语言意图与 refs，待夜间整理。详见 pa journal write --help。",
       "memory_save_result":"pa mem save-result 仅保存本会话中经批准的结果片段，详见 pa mem save-result --help。",
       "mem/smartgrep":"pa mem smartgrep 查询词作为首个参数，--instruct 指定检索意图，--rerank 设置重排条数，默认 8，0 关闭。详见 pa mem smartgrep --help。",
